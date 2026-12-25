@@ -219,6 +219,15 @@ the wrong aperture size. coreboot eventually learned to detect bad straps,
 force the platform through a controlled reset before memory initialization,
 and recover unattended.
 
+Both final firmware families also disable the Intel iGPU, matching the way
+these machines are wired. In the Apple EFI line this is the m0bil-derived
+platform-policy patch; it was the original Ivy cold-boot breakthrough because
+it avoided the incompatible integrated-graphics/stolen-memory policy path. In
+coreboot the mainboard devicetree sets `device ref igd off`, again treating the
+machine as discrete-GPU-only and hiding the iGPU HDMI codec from the PCH HDA
+link. The internal panel is behind the discrete graphics path, so the Intel
+iGPU alone was never the correct display answer.
+
 At another point a long display initialization problem turned out not to be a
 PCIe-generation or coreboot regression at all. A Linux boot stick was applying
 an ACPI override intended for a different card variant, supplying the wrong

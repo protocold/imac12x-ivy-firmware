@@ -95,11 +95,12 @@ already include `EnableGop` for UEFI/GOP video output.
 
 The Apple EFI images also integrate patch work derived from
 [m0bil's public iMac UEFI patches](https://github.com/m0bil/imac-uefi-patches),
-including the SPI flash-protection bypass/unlock, the 64-bit PCIe address-space
-window used by Windows UEFI resource allocation (including the well-known
-Windows audio fix), and the turbo-overclocking/maxbins unlock. The flash
-unlock intentionally weakens firmware write protection; understand that
-tradeoff before using software flashing.
+including the iGPU-disable platform-policy patch, the SPI flash-protection
+bypass/unlock, the 64-bit PCIe address-space window used by Windows UEFI
+resource allocation (including the well-known Windows audio fix), and the
+turbo-overclocking/maxbins unlock. The flash unlock intentionally weakens
+firmware write protection; understand that tradeoff before using software
+flashing.
 
 ## Critical compatibility warnings
 
@@ -165,6 +166,21 @@ experiments and feedback are welcome.
 
 Do not attach personalized firmware images, serial numbers, or other private
 machine identity data to public reports.
+
+## Integrated GPU policy
+
+Both firmware families disable the Intel iGPU; that is intentional.
+
+- The Apple EFI templates use the m0bil-derived platform-policy patch to
+  disable the iGPU. This was part of the original Ivy cold-boot breakthrough:
+  it avoided an incompatible integrated-graphics/stolen-memory policy path so
+  the discrete GPU could own the display.
+- The coreboot images set `device ref igd off` in the mainboard devicetree,
+  matching the Apple firmware's discrete-GPU-only policy and hiding the iGPU HDMI
+  codec from the PCH HDA link.
+
+These machines route the internal panel through the discrete graphics/PEG path.
+Do not expect the Intel iGPU alone to drive the internal panel.
 
 ## Using the coreboot images
 
