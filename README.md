@@ -55,7 +55,7 @@ Recommended starting points:
   expectation, not proof, until someone tests it.
 - **820-2828, closest-to-stock Apple behavior:** first choose a memory-init
   branch (Apple 2012 or ASUS 4102), then choose the GPU/wake variant. Use
-  `r28` or `r29A` for AMD GCN1-3 MXM cards that need wake-reset and
+  `r28` or `r29A` for AMD GCN1-3 MXM cards (sleep fix) that need wake-reset and
   Thunderbolt-rail handling; use `r27` or `r29N` for NVIDIA MXM cards or
   machines whose GPU survives stock sleep/wake.
 - **820-3126 Apple EFI experiment:** the Apple-side patch architecture is
