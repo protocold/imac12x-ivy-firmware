@@ -1,0 +1,3458 @@
+diff --git a/src/arch/x86/acpi_s3.c b/src/arch/x86/acpi_s3.c
+index d65a079829d..d14345d881a 100644
+--- a/src/arch/x86/acpi_s3.c
++++ b/src/arch/x86/acpi_s3.c
+@@ -4,6 +4,7 @@
+ #include <string.h>
+ #include <acpi/acpi.h>
+ #include <arch/cpu.h>
++#include <arch/io.h>
+ #include <commonlib/helpers.h>
+ #include <fallback.h>
+ #include <security/tcg/opal_s3_resume.h>
+@@ -16,8 +17,11 @@ asmlinkage void (*acpi_do_wakeup)(uintptr_t vector) = (void *)WAKEUP_BASE;
+ extern unsigned char __wakeup;
+ extern unsigned int __wakeup_size;
+ 
++#define S3W_MARK(v) do { outb(0x7b, 0x70); outb((v), 0x71); } while (0)
++
+ void __noreturn acpi_resume(void *wake_vec)
+ {
++	S3W_MARK(0xB0);
+ 	/* Call mainboard resume handler first, if defined. */
+ 	mainboard_suspend_resume();
+ 
+@@ -26,12 +30,14 @@ void __noreturn acpi_resume(void *wake_vec)
+ 
+ 	/* Copy wakeup trampoline in place. */
+ 	memcpy((void *)WAKEUP_BASE, &__wakeup, __wakeup_size);
++	S3W_MARK(0xB2);
+ 
+ 	set_boot_successful();
+ 
+ 	timestamp_add_now(TS_ACPI_WAKE_JUMP);
+ 
+ 	post_code(POSTCODE_OS_RESUME);
++	S3W_MARK(0xB3);
+ 	acpi_do_wakeup((uintptr_t)wake_vec);
+ 
+ 	die("Failed the jump to wakeup vector\n");
+diff --git a/src/arch/x86/postcar_loader.c b/src/arch/x86/postcar_loader.c
+index d3d3dac4c44..53bf8501898 100644
+--- a/src/arch/x86/postcar_loader.c
++++ b/src/arch/x86/postcar_loader.c
+@@ -1,5 +1,8 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#if CONFIG(BOARD_APPLE_IMAC12_2)
++#include <mainboard/apple/imac12_2/imac_diag.h>
++#endif
+ #include <arch/romstage.h>
+ #include <cbmem.h>
+ #include <console/console.h>
+@@ -166,6 +169,9 @@ static void run_postcar_phase(struct postcar_frame *pcf)
+ 	struct prog prog =
+ 		PROG_INIT(PROG_POSTCAR, CONFIG_CBFS_PREFIX "/postcar");
+ 
++#if CONFIG(BOARD_APPLE_IMAC12_2)
++	imac_step(0x18);
++#endif
+ 	vboot_run_logic();
+ 
+ 	if (resume_from_stage_cache()) {
+@@ -180,6 +186,9 @@ static void run_postcar_phase(struct postcar_frame *pcf)
+ 	} else
+ 		load_postcar_cbfs(&prog, pcf);
+ 
++#if CONFIG(BOARD_APPLE_IMAC12_2)
++	imac_step(0x19);
++#endif
+ 	/* As postcar exist, it's end of romstage here */
+ 	timestamp_add_now(TS_ROMSTAGE_END);
+ 
+@@ -188,6 +197,9 @@ static void run_postcar_phase(struct postcar_frame *pcf)
+ 	postcar_flush_cache();
+ 
+ 	prog_set_arg(&prog, (void *)cbmem_top());
++#if CONFIG(BOARD_APPLE_IMAC12_2)
++	imac_step(0x1a);
++#endif
+ 
+ 	prog_run(&prog);
+ }
+diff --git a/src/arch/x86/wakeup.S b/src/arch/x86/wakeup.S
+index 1afc3117355..25dd098ff90 100644
+--- a/src/arch/x86/wakeup.S
++++ b/src/arch/x86/wakeup.S
+@@ -16,6 +16,10 @@
+ 
+ 	.globl __wakeup
+ __wakeup:
++	mov	$0x7b, %al
++	out	%al, $0x70
++	mov	$0xB4, %al
++	out	%al, $0x71
+ #if ENV_X86_64
+ 	/* When called in x86_64 mode, the resume vector is in %rdi
+ 	 * instead of the stack, save it in 4(%rsp) for the 32-bit code.
+@@ -85,6 +89,10 @@ __wakeup:
+ 	/* Now really going into real mode */
+ 	ljmp	$0, $RELOCATED(1f)
+ 1:
++	mov	$0x7b, %al
++	out	%al, $0x70
++	mov	$0xC0, %al
++	out	%al, $0x71
+ 	movw	$0x0, %ax
+ 	movw	%ax, %ds
+ 	movw	%ax, %es
+@@ -92,6 +100,10 @@ __wakeup:
+ 	movw	%ax, %fs
+ 	movw	%ax, %gs
+ 
++	mov	$0x7b, %al
++	out	%al, $0x70
++	mov	$0xC1, %al
++	out	%al, $0x71
+ 	/* This is a FAR JMP to the OS waking vector. The C code changed
+ 	 * the address to be correct.
+ 	 */
+diff --git a/src/cpu/intel/model_206ax/Kconfig b/src/cpu/intel/model_206ax/Kconfig
+index a85e794762b..30765770314 100644
+--- a/src/cpu/intel/model_206ax/Kconfig
++++ b/src/cpu/intel/model_206ax/Kconfig
+@@ -29,6 +29,22 @@ config IED_REGION_SIZE
+ 	hex
+ 	default 0x400000
+ 
++config CPU_INTEL_MODEL_206AX_PKG_CST_LIMIT_C1
++	bool "Cap package C-state limit at C1"
++	default n
++	help
++	  EXPERIMENT: cap package C-state limit at C1 instead of no-limit.
++	  Debugging aid for marginal-link platforms where deep package
++	  C-state exit retrains PCIe links.
++
++config CPU_INTEL_MODEL_206AX_CST_UNLOCKED
++	bool
++	help
++	  Leave MSR_PKG_CST_CONFIG_CONTROL unlocked and without C1/C3
++	  auto-demotion, as Apple firmware does, so that macOS's
++	  AppleIntelCPUPowerManagement can program it. With the MSR locked
++	  and auto-demotion on, C6 requests are demoted to C3.
++
+ config MAX_CPUS
+ 	int
+ 	default 8
+diff --git a/src/cpu/intel/model_206ax/bootblock.c b/src/cpu/intel/model_206ax/bootblock.c
+index 6984dac86be..3ddc6ab56f0 100644
+--- a/src/cpu/intel/model_206ax/bootblock.c
++++ b/src/cpu/intel/model_206ax/bootblock.c
+@@ -89,8 +89,30 @@ static void set_soft_reset(u8 nominal_ratio, bool smt_opt)
+ 	system_reset();
+ }
+ 
++/*
++ * Sandy Bridge can come out of reset with FLEX_RATIO enabled but a zero
++ * ratio (seen on an i7-2600S: MSR 0x194 = 0x90000). Linux does not care,
++ * but XNU's tsc_init() uses an enabled flex ratio below the hardware max
++ * as the TSC/bus ratio and divides by it before any exception handler
++ * is up, so the machine triple-faults. Put the max non-turbo ratio there.
++ */
++static void fix_zero_flex_ratio(void)
++{
++	msr_t flex_ratio = rdmsr(MSR_FLEX_RATIO);
++
++	if (!(flex_ratio.lo & FLEX_RATIO_EN) || (flex_ratio.lo & FLEX_RATIO_LOCK) ||
++	    ((flex_ratio.lo >> 8) & 0xff))
++		return;
++
++	const u8 max_ratio = (rdmsr(MSR_PLATFORM_INFO).lo >> 8) & 0xff;
++	flex_ratio.lo = (flex_ratio.lo & ~0xff00) | (max_ratio << 8);
++	wrmsr(MSR_FLEX_RATIO, flex_ratio);
++}
++
+ void bootblock_cpu_init(void)
+ {
++	fix_zero_flex_ratio();
++
+ 	/* Set flex ratio and smt, and reset if needed */
+ 	set_soft_reset(set_flex_ratio_to_tdp_nominal(), get_uint_option("hyper_threading", 1));
+ }
+diff --git a/src/cpu/intel/model_206ax/model_206ax_init.c b/src/cpu/intel/model_206ax/model_206ax_init.c
+index 2778124c9bc..9f0628fd803 100644
+--- a/src/cpu/intel/model_206ax/model_206ax_init.c
++++ b/src/cpu/intel/model_206ax/model_206ax_init.c
+@@ -202,12 +202,20 @@ static void configure_c_states(struct device *dev)
+ 	msr = rdmsr(MSR_PKG_CST_CONFIG_CONTROL);
+ 	msr.lo |= (1 << 28);	// C1 Auto Undemotion Enable
+ 	msr.lo |= (1 << 27);	// C3 Auto Undemotion Enable
+-	msr.lo |= (1 << 26);	// C1 Auto Demotion Enable
+-	msr.lo |= (1 << 25);	// C3 Auto Demotion Enable
++	if (CONFIG(CPU_INTEL_MODEL_206AX_CST_UNLOCKED)) {
++		msr.lo &= ~((1 << 26) | (1 << 25));	// No C1/C3 Auto Demotion
++	} else {
++		msr.lo |= (1 << 26);	// C1 Auto Demotion Enable
++		msr.lo |= (1 << 25);	// C3 Auto Demotion Enable
++	}
+ 	msr.lo &= ~(1 << 10);	// Disable IO MWAIT redirection
+-	msr.lo |= 7;		// No package C-state limit
++	if (CONFIG(CPU_INTEL_MODEL_206AX_PKG_CST_LIMIT_C1))
++		msr.lo = (msr.lo & ~7) | 1;	// EXPERIMENT: cap package C-state at C1
++	else
++		msr.lo |= 7;		// No package C-state limit
+ 
+-	msr.lo |= (1 << 15);	// Lock C-State MSR
++	if (!CONFIG(CPU_INTEL_MODEL_206AX_CST_UNLOCKED))
++		msr.lo |= (1 << 15);	// Lock C-State MSR
+ 	wrmsr(MSR_PKG_CST_CONFIG_CONTROL, msr);
+ 
+ 	if (boot_cpu()) {
+diff --git a/src/device/pciexp_device.c b/src/device/pciexp_device.c
+index 8fd7017582d..bf50263e693 100644
+--- a/src/device/pciexp_device.c
++++ b/src/device/pciexp_device.c
+@@ -11,6 +11,11 @@
+ #include <thread.h>
+ #include <timer.h>
+ 
++/* Optional mainboard-only trace points around PCIe bridge scanning. */
++__weak void mainboard_pciexp_scan_bus_diag(const struct device *dev, const char *phase)
++{
++}
++
+ static unsigned int ext_cap_id(unsigned int cap)
+ {
+ 	return cap & 0xffff;
+@@ -924,6 +929,7 @@ void pciexp_scan_bus(struct bus *bus, unsigned int min_devfn,
+ 	pciexp_dev_set_max_payload_size(bus->dev, max_payload);
+ 
+ 	pci_scan_bus(bus, min_devfn, max_devfn);
++	mainboard_pciexp_scan_bus_diag(bus->dev, "after-pci-scan");
+ 
+ 	for (child = bus->children; child; child = child->sibling) {
+ 		if (child->path.type != DEVICE_PATH_PCI)
+@@ -943,8 +949,11 @@ void pciexp_scan_bus(struct bus *bus, unsigned int min_devfn,
+ 	 */
+ 	if (!has_children && pcie_is_root_port(bus->dev) && CONFIG(PCIEXP_ASPM)) {
+ 		root_cap = pci_find_capability(bus->dev, PCI_CAP_ID_PCIE);
+-		if (root_cap)
++		if (root_cap) {
++			mainboard_pciexp_scan_bus_diag(bus->dev, "before-empty-aspm");
+ 			pciexp_enable_aspm_root_port_only(bus->dev, root_cap);
++			mainboard_pciexp_scan_bus_diag(bus->dev, "after-empty-aspm");
++		}
+ 	}
+ 
+ 	/*
+@@ -961,8 +970,12 @@ void pciexp_scan_bus(struct bus *bus, unsigned int min_devfn,
+ 		printk(BIOS_INFO, "%s: Setting Max_Payload_Size to %d for devices under this"
+ 				  " root port\n", dev_path(bus->dev), 1 << (max_payload + 7));
+ 
++		mainboard_pciexp_scan_bus_diag(bus->dev, "before-mps-sync");
+ 		pciexp_sync_max_payload_size(bus, max_payload);
++		mainboard_pciexp_scan_bus_diag(bus->dev, "after-mps-sync");
+ 	}
++
++	mainboard_pciexp_scan_bus_diag(bus->dev, "exit");
+ }
+ 
+ void pciexp_scan_bridge(struct device *dev)
+diff --git a/src/drivers/usb/ehci.h b/src/drivers/usb/ehci.h
+index 3feab865991..acfc858bb4b 100644
+--- a/src/drivers/usb/ehci.h
++++ b/src/drivers/usb/ehci.h
+@@ -162,6 +162,7 @@ struct ehci_dbg_port {
+ #define DBGP_ENABLED	(1<<28)
+ #define DBGP_DONE	(1<<16)
+ #define DBGP_INUSE	(1<<10)
++#define DBGP_CLAIM	(DBGP_OWNER | DBGP_ENABLED | DBGP_INUSE)
+ #define DBGP_ERRCODE(x)	(((x)>>7)&0x07)
+ #	define DBGP_ERR_BAD	1
+ #	define DBGP_ERR_SIGNAL	2
+diff --git a/src/drivers/usb/ehci_debug.c b/src/drivers/usb/ehci_debug.c
+index 4ddefcc8d39..98282dd6359 100644
+--- a/src/drivers/usb/ehci_debug.c
++++ b/src/drivers/usb/ehci_debug.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <stdint.h>
++#include <bootstate.h>
+ #include <console/console.h>
+ #include <console/usb.h>
+ #include <arch/io.h>
+@@ -32,8 +33,6 @@ struct ehci_debug_info {
+ 
+ #define DBGP_LEN_UPDATE(x, len) (((x) & ~0x0f) | ((len) & 0x0f))
+ 
+-#define DBGP_CLAIM (DBGP_OWNER | DBGP_ENABLED | DBGP_INUSE)
+-
+ #define HUB_ROOT_RESET_TIME	50	/* times are in msec */
+ #define HUB_SHORT_RESET_TIME	10
+ #define HUB_LONG_RESET_TIME	200
+@@ -652,6 +651,40 @@ void usbdebug_disable(void)
+ 		dbg_info->ep_pipe[i].status &= ~DBGP_EP_ENABLED;
+ }
+ 
++/*
++ * The EHCI debug port is only useful to coreboot while it owns the
++ * machine. On the S3 resume path the OS expects to find its USB host
++ * controller and the devices behind it in the state it suspended them
++ * in. Handing the controller over with the debug claim still active
++ * leaves the physical port routed to the firmware debug engine, which
++ * the kernel's EHCI resume path does not necessarily release the same
++ * way its cold-boot probe does — the port then fails to re-enumerate.
++ * BS_OS_RESUME runs only on a real OS resume and after the last
++ * console output, so releasing the claim here costs nothing on the
++ * normal boot path.
++ */
++static void usbdebug_release_hw_claim(void *unused)
++{
++	struct ehci_debug_info *dbg_info = dbgp_ehci_info();
++	struct ehci_dbg_port *ehci_debug;
++	u32 ctrl;
++
++	(void)unused;
++
++	if (!dbg_info->ehci_debug)
++		return;
++
++	ehci_debug = (void *)(uintptr_t)dbg_info->ehci_debug;
++	ctrl = read32(&ehci_debug->control);
++	printk(BIOS_INFO,
++	       "usbdebug: releasing EHCI debug claim (ctrl=%08x)\n", ctrl);
++	ehci_dbg_release_claim(ehci_debug);
++	usbdebug_disable();
++}
++
++BOOT_STATE_INIT_ENTRY(BS_OS_RESUME, BS_ON_ENTRY,
++		      usbdebug_release_hw_claim, NULL);
++
+ #endif
+ 
+ int usbdebug_hw_init(bool force)
+@@ -700,8 +733,11 @@ static void migrate_ehci_debug(int is_recovery)
+ 	}
+ 
+ 	rv = usbdebug_hw_init(false);
++	/* Retry after chipset setup even if pre-RAM probing marked it absent. */
++	if (rv < 0 && CONFIG(USBDEBUG_IN_PRE_RAM) && ENV_RAMSTAGE)
++		rv = usbdebug_hw_init(true);
+ 	if (rv < 0)
+-		printk(BIOS_DEBUG, "usbdebug: Failed hardware init\n");
++		printk(BIOS_DEBUG, "usbdebug: Failed hardware init (%d)\n", rv);
+ 	else
+ 		printk(BIOS_DEBUG, "usbdebug: " ENV_STRING " starting...\n");
+ }
+@@ -731,7 +767,8 @@ void usbdebug_init(void)
+ 	 */
+ 	if (CONFIG(USBDEBUG_IN_PRE_RAM)
+ 	    && (ENV_SEPARATE_ROMSTAGE || ENV_BOOTBLOCK))
+-		usbdebug_hw_init(false);
++		/* Retry in romstage even if an earlier bootblock probe failed. */
++		usbdebug_hw_init(ENV_SEPARATE_ROMSTAGE);
+ 
+ 	/* USB console init is done early in ramstage if it was
+ 	 * not done in romstage, this does not require CBMEM.
+diff --git a/src/drivers/usb/ehci_debug.h b/src/drivers/usb/ehci_debug.h
+index 26133861c84..93ff80bf1b1 100644
+--- a/src/drivers/usb/ehci_debug.h
++++ b/src/drivers/usb/ehci_debug.h
+@@ -3,8 +3,11 @@
+ #ifndef _EHCI_DEBUG_H_
+ #define _EHCI_DEBUG_H_
+ 
++#include <device/mmio.h>
+ #include <types.h>
+ 
++#include "ehci.h"
++
+ void usbdebug_re_enable(uintptr_t ehci_base);
+ void usbdebug_disable(void);
+ 
+@@ -25,7 +28,19 @@ void ehci_debug_select_port(unsigned int port);
+ #define DBGP_CONSOLE_EPOUT	1
+ #define DBGP_CONSOLE_EPIN	2
+ 
+-struct ehci_dbg_port;
++/*
++ * Clear a firmware debug claim (owner/enabled/in-use and a pending OUT
++ * flag) on the debug port, giving the physical port back to the EHCI
++ * host function. Returns the debug port control register value from
++ * before the release.
++ */
++static inline u32 ehci_dbg_release_claim(struct ehci_dbg_port *ehci_debug)
++{
++	u32 ctrl = read32(&ehci_debug->control);
++
++	write32(&ehci_debug->control, ctrl & ~(DBGP_CLAIM | DBGP_OUT));
++	return ctrl;
++}
+ 
+ struct dbgp_pipe
+ {
+diff --git a/src/drivers/usb/pci_ehci.c b/src/drivers/usb/pci_ehci.c
+index 8b68bc24d85..ae4f630cd5c 100644
+--- a/src/drivers/usb/pci_ehci.c
++++ b/src/drivers/usb/pci_ehci.c
+@@ -18,14 +18,26 @@ static struct device_operations ehci_dbg_ops;
+ int ehci_debug_hw_enable(unsigned int *base, unsigned int *dbg_offset)
+ {
+ 	pci_devfn_t dev = pci_ehci_dbg_dev(CONFIG_USBDEBUG_HCD_INDEX);
++	u8 bus = PCI_DEV2BUS(dev);
++	u8 slot = PCI_SLOT(PCI_DEV2DEVFN(dev));
++	u8 func = PCI_FUNC(PCI_DEV2DEVFN(dev));
++
++	printk(BIOS_INFO, "usbdebug-diag: HCD %u selected %02x:%02x.%u\n",
++	       CONFIG_USBDEBUG_HCD_INDEX, bus, slot, func);
+ 
+ 	/* We only support controllers on bus 0. */
+-	if (PCI_DEV2SEGBUS(dev) != 0)
++	if (PCI_DEV2SEGBUS(dev) != 0) {
++		printk(BIOS_ERR, "usbdebug-diag: reject nonzero segment/bus %x\n",
++		       PCI_DEV2SEGBUS(dev));
+ 		return -1;
++	}
+ 
+ 	u32 class = pci_s_read_config32(dev, PCI_CLASS_REVISION) >> 8;
+-	if (class != PCI_EHCI_CLASSCODE)
++	if (class != PCI_EHCI_CLASSCODE) {
++		printk(BIOS_ERR, "usbdebug-diag: reject class %06x (expected %06x) at %02x:%02x.%u\n",
++		       class, PCI_EHCI_CLASSCODE, bus, slot, func);
+ 		return -1;
++	}
+ 
+ 	u8 pm_cap = pci_s_find_capability(dev, PCI_CAP_ID_PM);
+ 	if (pm_cap) {
+@@ -37,15 +49,23 @@ int ehci_debug_hw_enable(unsigned int *base, unsigned int *dbg_offset)
+ 	}
+ 
+ 	u8 pos = pci_s_find_capability(dev, PCI_CAP_ID_EHCI_DEBUG);
+-	if (!pos)
++	if (!pos) {
++		printk(BIOS_ERR, "usbdebug-diag: EHCI debug capability absent at %02x:%02x.%u\n",
++		       bus, slot, func);
+ 		return -1;
++	}
+ 
+ 	u32 cap = pci_s_read_config32(dev, pos);
++	printk(BIOS_INFO, "usbdebug-diag: class=%06x debug-cap@%02x=%08x\n",
++	       class, pos, cap);
+ 
+ 	/* FIXME: We should remove static EHCI_BAR_INDEX. */
+ 	u8 ehci_bar = 0x10 + 4 * ((cap >> 29) - 1);
+-	if (ehci_bar != EHCI_BAR_INDEX)
++	if (ehci_bar != EHCI_BAR_INDEX) {
++		printk(BIOS_ERR, "usbdebug-diag: reject debug BAR %02x (expected %02x)\n",
++		       ehci_bar, EHCI_BAR_INDEX);
+ 		return -1;
++	}
+ 
+ 	pci_s_write_config32(dev, ehci_bar, CONFIG_EHCI_BAR);
+ 
+@@ -54,6 +74,8 @@ int ehci_debug_hw_enable(unsigned int *base, unsigned int *dbg_offset)
+ 
+ 	*base = CONFIG_EHCI_BAR;
+ 	*dbg_offset = (cap>>16) & 0x1ffc;
++	printk(BIOS_INFO, "usbdebug-diag: PCI checks passed, BAR=%08x debug-offset=%x\n",
++	       *base, *dbg_offset);
+ 
+ 	return 0;
+ }
+diff --git a/src/include/device/pciexp.h b/src/include/device/pciexp.h
+index 2afa813bb24..934b62460a4 100644
+--- a/src/include/device/pciexp.h
++++ b/src/include/device/pciexp.h
+@@ -49,6 +49,8 @@ static inline bool pciexp_is_downstream_port(int type)
+ 
+ bool pciexp_dev_is_slot_hot_plug_cap(struct device *dev);
+ 
++void mainboard_pciexp_scan_bus_diag(const struct device *dev, const char *phase);
++
+ struct device *pcie_find_dsn(const uint64_t serial, const uint16_t vid,
+ 	struct device *from);
+ 
+diff --git a/src/lib/hardwaremain.c b/src/lib/hardwaremain.c
+index 7e5d848af90..5c8b54ba3dd 100644
+--- a/src/lib/hardwaremain.c
++++ b/src/lib/hardwaremain.c
+@@ -16,6 +16,9 @@
+ #include <commonlib/helpers.h>
+ #include <console/console.h>
+ #include <delay.h>
++#include <arch/io.h>
++#include <string.h>
++#include <southbridge/intel/bd82x6x/pch.h>
+ #include <device/device.h>
+ #include <device/pci.h>
+ #include <program_loading.h>
+@@ -157,6 +160,13 @@ static boot_state_t bs_os_resume_check(void *arg)
+ 		wake_vector = acpi_find_wakeup_vector();
+ 
+ 	if (wake_vector != NULL) {
++		const u8 *v = (const u8 *)wake_vector;
++		printk(BIOS_NOTICE,
++		       "wakevec %p: %02x %02x %02x %02x %02x %02x %02x %02x "
++		       "%02x %02x %02x %02x %02x %02x %02x %02x\n",
++		       wake_vector,
++		       v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
++		       v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+ 		boot_states[BS_OS_RESUME].arg = wake_vector;
+ 		return BS_OS_RESUME;
+ 	}
+@@ -166,8 +176,51 @@ static boot_state_t bs_os_resume_check(void *arg)
+ 	return BS_WRITE_TABLES;
+ }
+ 
++#define S3W_MARK(idx, v) do { outb((idx), 0x70); outb((v), 0x71); } while (0)
++
+ static boot_state_t bs_os_resume(void *wake_vector)
+ {
++	u8 flag;
++	S3W_MARK(0x7c, 0xD0);
++	outb(0x70, 0x70);
++	flag = inb(0x71);
++	if (flag == 0x5a) {
++		/* real-mode IVT: NMI(vec2)->0x7C00, all else->0x7C40 handlers */
++		static const u8 nmi_h[] = {
++			0xB0,0x7B,0xE6,0x70, 0xB0,0xE7,0xE6,0x71, 0xCF };
++		static const u8 oth_h[] = {
++			0xB0,0x7B,0xE6,0x70, 0xB0,0xE8,0xE6,0x71, 0xCF };
++		memcpy((void *)0x7C00, nmi_h, sizeof(nmi_h));
++		memcpy((void *)0x7C40, oth_h, sizeof(oth_h));
++		for (int i = 0; i < 256; i++)
++			*(volatile u32 *)(i * 4) = (i == 2) ? 0x7C00 : 0x7C40;
++		*(volatile u32 *)wake_vector = 0x00FEEBFA; /* cli; jmp $ */
++		S3W_MARK(0x71, flag); /* flag readback marker */
++	}
++	if (flag == 0x5b || flag == 0x5c) {
++		/* hold: don't jump; poll MXM_GOOD (GPIO35), PM1_STS, GPE0_STS
++		 * while waiting for the external ~19s kill. Telemetry -> CMOS. */
++		const u16 gpiob = pci_s_read_config16(PCH_LPC_DEV, 0x48) & 0xfffc;
++		const u16 pmb = pci_s_read_config16(PCH_LPC_DEV, 0x40) & 0xff80;
++		if (flag == 0x5c) {
++			/* drive MXM_GOOD (GPIO35) high: GP_IO_SEL2 out, LVL2 hi */
++			outl(inl(gpiob + 0x34) & ~(1 << 3), gpiob + 0x34);
++			outl(inl(gpiob + 0x38) | (1 << 3), gpiob + 0x38);
++		}
++		u8 seen = 0;
++		for (int t = 0; t < 80; t++) {
++			seen |= inb(gpiob + 0x38); /* GP_LVL2[7:0] = GPIO32-39 */
++			S3W_MARK(0x6f, seen);
++			S3W_MARK(0x72, inb(pmb + 0x00));	 /* PM1_STS lo */
++			S3W_MARK(0x73, inb(pmb + 0x20));	 /* GPE0_STS[0] */
++			S3W_MARK(0x74, t);		 /* seconds alive */
++			S3W_MARK(0x75, inb(pmb + 0x21));	 /* GPE0_STS[1] */
++			mdelay(500);
++			mdelay(500);
++		}
++	}
++	mdelay(500);
++	S3W_MARK(0x7c, 0xD1);
+ 	if (CONFIG(HAVE_ACPI_RESUME)) {
+ 		arch_bootstate_coreboot_exit();
+ 		acpi_resume(wake_vector);
+diff --git a/src/lib/timestamp.c b/src/lib/timestamp.c
+index d91e168ad8f..208dc9f0c76 100644
+--- a/src/lib/timestamp.c
++++ b/src/lib/timestamp.c
+@@ -118,10 +118,39 @@ static void timestamp_add_table_entry(struct timestamp_table *ts_table,
+ 		printk(BIOS_ERR, "Timestamp table full\n");
+ }
+ 
++#if CONFIG(BOARD_APPLE_IMAC12_2) && CONFIG(IMAC_DIAGNOSTICS) && ENV_X86 && !ENV_SMM
++#include <mainboard/apple/imac12_2/imac_diag.h>
++/* iMac12,x hang hunt: see imac_diag.h for the CMOS layout. */
++static void imac_progress_mark(enum timestamp_id id)
++{
++	if (ENV_BOOTBLOCK) {
++		static bool saved;
++		if (!saved) {
++			imac_cmos_wr(IMAC_CMOS_PREV, imac_cmos_rd(IMAC_CMOS_LAST));
++			imac_cmos_wr(IMAC_CMOS_PREV + 1, imac_cmos_rd(IMAC_CMOS_LAST + 1));
++			u8 n = imac_cmos_rd(IMAC_CMOS_BOOTS);
++			if (n < 250)
++				imac_cmos_wr(IMAC_CMOS_BOOTS, ++n);
++			if (n <= IMAC_RING_SLOTS)
++				for (int i = 0; i < 4; i++)
++					imac_cmos_wr(imac_slot() + i, 0);
++			saved = true;
++		}
++	}
++	imac_cmos_wr(IMAC_CMOS_LAST, id & 0xff);
++	imac_cmos_wr(IMAC_CMOS_LAST + 1, (id >> 8) & 0xff);
++	imac_cmos_wr(imac_slot(), id & 0xff);
++}
++#else
++static void imac_progress_mark(enum timestamp_id id) {}
++#endif
++
+ void timestamp_add(enum timestamp_id id, int64_t ts_time)
+ {
+ 	struct timestamp_table *ts_table;
+ 
++	imac_progress_mark(id);
++
+ 	if (!timestamp_should_run())
+ 		return;
+ 
+diff --git a/src/mainboard/apple/imac12_2/Kconfig b/src/mainboard/apple/imac12_2/Kconfig
+new file mode 100644
+index 00000000000..8d2327a1051
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/Kconfig
+@@ -0,0 +1,100 @@
++## SPDX-License-Identifier: GPL-2.0-only
++
++if BOARD_APPLE_IMAC12_2
++
++config BOARD_SPECIFIC_OPTIONS
++	def_bool y
++	select BOARD_ROMSIZE_KB_8192
++	select CPU_INTEL_MODEL_206AX_CST_UNLOCKED
++	select HAVE_ACPI_RESUME
++	select HAVE_ACPI_TABLES
++	# FIXME: Intel libgfxinit is not enabled for first-pass compile.
++	# The iMac internal panel likely depends on the discrete AMD GPU path.
++	# EDK2 handles UEFI PCI option ROMs directly; do not build the legacy
++	# Intel VGA INT15 shim while coreboot VGA-ROM execution is disabled.
++	select INTEL_INT15 if VGA_ROM_RUN
++	select NORTHBRIDGE_INTEL_SANDYBRIDGE
++	select SERIRQ_CONTINUOUS_MODE
++	select SOUTHBRIDGE_INTEL_BD82X6X
++	# USE_NATIVE_RAMINIT is left at its default (y) rather than forced:
++	# clearing it selects the Intel System Agent (mrc.bin) raminit,
++	# which is the diagnostic A/B experiment for S3 DRAM self-refresh.
++
++config MAINBOARD_DIR
++	string
++	default "apple/imac12_2"
++
++config MAINBOARD_PART_NUMBER
++	string
++	default "iMac12,2"
++
++config VGA_BIOS_ID
++	string
++	default "8086,0102"
++
++config USBDEBUG_HCD_INDEX
++	int
++	# EHCI #2 (00:1a.0, 8086:1c2d) hosts PCH USB Port 9 = USBP9P/N (balls
++	# BT27/BR26), which is a designated direct debug port (datasheet 5.18:
++	# debug traffic only on Port 1 & Port 9). The rear iSight camera hangs
++	# directly off USBP9 with no hub, so USB debug can reach it without
++	# hub traversal. USB debug hardcodes physical port of the selected EHCI.
++	default 2
++
++config USBDEBUG_OPTIONAL_HUB_PORT
++	int
++	# Direct debug port (USBP9 / camera port) needs NO hub traversal.
++	# Hub traversal was needed only for the dead rear-port path (EHCI #1
++	# root port 1 = USBP0 -> U3500 hub -> J4600); the debug port cannot be
++	# reached through a hub per datasheet 5.18.9, so keep this at 0.
++	default 0
++config PRERAM_CBMEM_CONSOLE_SIZE
++	hex
++	# The default 3 KiB truncates romstage before CBMEM comes up, which hides
++	# the early boot path in `cbmem -1`. CAR has room for 16 KiB.
++	default 0x4000
++
++config IMAC_SMI_SLEEP_PTS
++	bool "Replicate Apple's _PTS writes (SMC sleep state, GPIO 12/22/45) in the sleep SMI"
++	default y
++
++config IMAC_DIAGNOSTICS
++	bool "Compile in the S3/boot diagnostic instrumentation"
++	default n
++	help
++	  The reverse-engineering instrumentation built up during the S3
++	  resume investigation: RTC-CMOS boot breadcrumbs (imac_diag),
++	  PCH/MC register dumps (s3diag), the DRAM-retention canary, the
++	  early GPU config-space probe (gpuprobe) and the SMI recording in
++	  the shared southbridge SMI handlers. All of it is read-only with
++	  respect to the OS, but it is pure debug machinery and production
++	  builds should leave this off.
++
++	  The hardware workarounds are functional and stay regardless of
++	  this switch: GPU strap self-heal, the Light Ridge power-on
++	  sequence, Apple's _PTS replication, the DRAM-reset gate drive
++	  and the PM1/GPE0 wake-status preservation.
++
++config IMAC_VARIANT_820_3126
++	bool "Board is an iMac12,1 820-3126 (not iMac12,2 820-2828)"
++	help
++	  Both boards use this mainboard code with identical devicetrees; the only
++	  silicon-visible difference is the audio codec subsystem ID AppleHDA keys
++	  on: 0x106b0900 on the 820-3126, 0x106b2000 on the 820-2828.
++
++config IMAC_GPU_STRAP_HEAL
++	bool "Reset once more from romstage when the MXM GPU straps read bad"
++	default y
++	help
++	  When the Venus XTX comes out of a platform reset with bad straps,
++	  romstage issues another reset before anything touches the card,
++	  which re-latches them correctly (see gpuretry.c). Bounded to four
++	  tries; without it, or after them, a bad-strap boot continues on
++	  the CBFS VBIOS / embedded GOP fallbacks.
++
++config IMAC_GPU_STRAP_HEAL_S3
++	bool "Also re-latch bad MXM GPU straps on S3 resume (reset with DRAM held)"
++	depends on IMAC_GPU_STRAP_HEAL
++	default y
++
++endif
+diff --git a/src/mainboard/apple/imac12_2/Kconfig.name b/src/mainboard/apple/imac12_2/Kconfig.name
+new file mode 100644
+index 00000000000..39638ced5c0
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/Kconfig.name
+@@ -0,0 +1,2 @@
++config BOARD_APPLE_IMAC12_2
++	bool "iMac12,2"
+diff --git a/src/mainboard/apple/imac12_2/Makefile.mk b/src/mainboard/apple/imac12_2/Makefile.mk
+new file mode 100644
+index 00000000000..8d7c6a86b9b
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/Makefile.mk
+@@ -0,0 +1,14 @@
++bootblock-y += early_init.c
++bootblock-y += gpio.c
++bootblock-$(CONFIG_IMAC_DIAGNOSTICS) += gpuprobe.c
++bootblock-$(CONFIG_IMAC_DIAGNOSTICS) += s3diag.c
++romstage-y += early_init.c
++romstage-y += gpio.c
++romstage-y += gpuretry.c
++romstage-$(CONFIG_IMAC_DIAGNOSTICS) += gpuprobe.c
++romstage-$(CONFIG_IMAC_DIAGNOSTICS) += s3diag.c
++ramstage-$(CONFIG_IMAC_DIAGNOSTICS) += s3diag.c
++ramstage-$(CONFIG_IMAC_DIAGNOSTICS) += gpuprobe.c
++ramstage-y += pegfix.c
++smm-y += smihandler.c
++ramstage-$(CONFIG_MAINBOARD_USE_LIBGFXINIT) += gma-mainboard.ads
+diff --git a/src/mainboard/apple/imac12_2/acpi/ec.asl b/src/mainboard/apple/imac12_2/acpi/ec.asl
+new file mode 100644
+index 00000000000..e69de29bb2d
+diff --git a/src/mainboard/apple/imac12_2/acpi/platform.asl b/src/mainboard/apple/imac12_2/acpi/platform.asl
+new file mode 100644
+index 00000000000..aff432b6f47
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/acpi/platform.asl
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++Method(_WAK, 1)
++{
++	Return(Package() {0, 0})
++}
++
++Method(_PTS, 1)
++{
++}
+diff --git a/src/mainboard/apple/imac12_2/acpi/superio.asl b/src/mainboard/apple/imac12_2/acpi/superio.asl
+new file mode 100644
+index 00000000000..e69de29bb2d
+diff --git a/src/mainboard/apple/imac12_2/acpi_tables.c b/src/mainboard/apple/imac12_2/acpi_tables.c
+new file mode 100644
+index 00000000000..fe90000ee14
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/acpi_tables.c
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <acpi/acpi_gnvs.h>
++#include <cf9_reset.h>
++#include <soc/nvs.h>
++
++/*
++ * A conventional CF9 system reset (0x06) leaves platform state behind on
++ * iMac12,2 and the following boot stalls after the UEFI-to-OS handoff.  The
++ * failure occurs with both Sandy Bridge and Ivy Bridge CPUs.  A CF9 full
++ * reset (0x0e) was verified on hardware to restore the Linux boot path, so
++ * advertise that reset value to the operating system.
++ */
++void mainboard_fill_fadt(acpi_fadt_t *fadt)
++{
++	fadt->reset_value = FULL_RST | RST_CPU | SYS_RST;
++}
++
++/* FIXME: check this function.  */
++void mainboard_fill_gnvs(struct global_nvs *gnvs)
++{
++	/* The lid is open by default. */
++	gnvs->lids = 1;
++
++	/* Temperature at which OS will shutdown */
++	gnvs->tcrt = 100;
++	/* Temperature at which OS will throttle CPU */
++	gnvs->tpsv = 90;
++}
+diff --git a/src/mainboard/apple/imac12_2/board_info.txt b/src/mainboard/apple/imac12_2/board_info.txt
+new file mode 100644
+index 00000000000..be6bff85603
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/board_info.txt
+@@ -0,0 +1,4 @@
++Category: desktop
++ROM protocol: SPI
++Flashrom support: n
++FIXME: check category, , put ROM package, ROM socketed, Release year
+diff --git a/src/mainboard/apple/imac12_2/devicetree.cb b/src/mainboard/apple/imac12_2/devicetree.cb
+new file mode 100644
+index 00000000000..846eb28e3ce
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/devicetree.cb
+@@ -0,0 +1,117 @@
++chip northbridge/intel/sandybridge # FIXME: GPU registers may not always apply.
++	register "spd_addresses" = "{ 0x50, 0x51, 0x52, 0x53 }"
++	chip cpu/intel/model_206ax
++		# Maxbins turbo override DISABLED: any write to
++		# MSR_TURBO_RATIO_LIMIT -- even honest factory+4 values, even
++		# with ACPI publishing factory ratios -- makes macOS 10.13
++		# AppleIntelCPUPowerManagement panic at boot ("No HPETs
++		# available... CPU(s) configured incorrectly"). macOS reads
++		# the live MSR and objects to any deviation from the fused
++		# factory ratios. The machinery stays in model_206ax for
++		# reference, but the only safe firmware configuration is to
++		# leave the MSR untouched. Linux userspace can raise the
++		# limits post-boot (wrmsr 0x1ad) without firmware involvement.
++		register "turbo_limits.limit_1c" = "0"
++		register "turbo_limits.limit_2c" = "0"
++		register "turbo_limits.limit_3c" = "0"
++		register "turbo_limits.limit_4c" = "0"
++		device cpu_cluster 0 on end
++	end
++	register "gfx" = "GMA_STATIC_DISPLAYS(0)"
++	register "gpu_cpu_backlight" = "0x00000000"
++	register "gpu_dp_b_hotplug" = "0"
++	register "gpu_dp_c_hotplug" = "0"
++	register "gpu_dp_d_hotplug" = "0"
++	register "gpu_panel_port_select" = "0"
++	register "gpu_panel_power_backlight_off_delay" = "0"
++	register "gpu_panel_power_backlight_on_delay" = "0"
++	register "gpu_panel_power_cycle_delay" = "4"
++	register "gpu_panel_power_down_delay" = "0"
++	register "gpu_panel_power_up_delay" = "0"
++	register "gpu_pch_backlight" = "0x00000000"
++	device domain 0x0 on
++		chip southbridge/intel/bd82x6x # Intel Series 6 Cougar Point PCH
++			register "docking_supported" = "0"
++			register "gen1_dec" = "0x000c0681"
++			register "gen2_dec" = "0x000c1641"
++			register "gen3_dec" = "0x001c0301"
++			register "gen4_dec" = "0x00fc0701"
++			register "pcie_hotplug_map" = "{ 0, 0, 0, 0, 1, 0, 0, 0 }"
++			register "pcie_port_coalesce" = "1"
++			register "sata_interface_speed_support" = "0x3"
++			register "sata_port_map" = "0x7"
++			register "spi_lvscc" = "0x0"
++			register "spi_uvscc" = "0x2005"
++			# Apple firmware programs USBIR0-USBIR13 to 0x20000f53,
++			# leaves USBPDO clear, and has no USBOCM mappings. Current
++			# bd82x6x code maps current index 6 to that exact USBIR value.
++			register "usb_port_config" = "{
++				{ 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 },
++				{ 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 },
++				{ 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 }, { 1, 6, -1 },
++				{ 1, 6, -1 }, { 1, 6, -1 }
++			}"
++			device ref mei1 on # Management Engine Interface 1
++				subsystemid 0x8086 0x7270
++			end
++			device ref mei2 off # Management Engine Interface 2
++			end
++			device ref me_ide_r off # Management Engine IDE-R
++			end
++			device ref me_kt off # Management Engine KT
++			end
++			device ref gbe off # Intel Gigabit Ethernet
++			end
++			device ref ehci2 on # USB2 EHCI #2 Unsupported PCI device 8086:1c2c
++				subsystemid 0x8086 0x7270
++			end
++			device ref hda on # High Definition Audio
++				subsystemid 0x8086 0x7270
++			end
++			device ref pcie_rp1 on # PCIe Port #1
++				subsystemid 0x8086 0x7270
++			end
++			device ref pcie_rp2 on # PCIe Port #2
++				subsystemid 0x8086 0x7270
++			end
++			device ref pcie_rp3 on # PCIe Port #3
++				subsystemid 0x8086 0x7270
++			end
++			device ref pcie_rp4 off # PCIe Port #4
++			end
++			device ref pcie_rp5 on # PCIe Port #5 - Light Ridge TB, hotplug-managed
++				subsystemid 0x8086 0x7270
++			end
++			device ref pcie_rp6 off # PCIe Port #6
++			end
++			device ref pcie_rp7 off # PCIe Port #7
++			end
++			device ref pcie_rp8 off # PCIe Port #8
++			end
++			device ref ehci1 on # USB2 EHCI #1 Unsupported PCI device 8086:1c27
++				subsystemid 0x8086 0x7270
++			end
++			device ref pci_bridge off # PCI bridge
++			end
++			device ref lpc on # LPC bridge
++				subsystemid 0x8086 0x7270
++			end
++			device ref sata1 on # SATA Controller 1
++				subsystemid 0x8086 0x7270
++			end
++			device ref smbus on # SMBus
++				subsystemid 0x8086 0x7270
++			end
++			device ref sata2 off # SATA Controller 2
++			end
++			device ref thermal off # Thermal
++			end
++		end
++		device ref host_bridge on # Host bridge Host bridge
++		end
++		device ref peg10 on # PEG
++		end
++		device ref igd off # iGPU: off as with Apple firmware (dGPU only); hides its HDMI codec from the PCH HDA link
++		end
++	end
++end
+diff --git a/src/mainboard/apple/imac12_2/dsdt.asl b/src/mainboard/apple/imac12_2/dsdt.asl
+new file mode 100644
+index 00000000000..7d13c55b087
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/dsdt.asl
+@@ -0,0 +1,30 @@
++#define BRIGHTNESS_UP \_SB.PCI0.GFX0.INCB
++#define BRIGHTNESS_DOWN \_SB.PCI0.GFX0.DECB
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++
++#include <acpi/acpi.h>
++
++DefinitionBlock(
++	"dsdt.aml",
++	"DSDT",
++	ACPI_DSDT_REV_2,
++	OEM_ID,
++	ACPI_TABLE_CREATOR,
++	0x20141018	/* OEM revision */
++)
++{
++	#include <acpi/dsdt_top.asl>
++	#include "acpi/platform.asl"
++	#include <cpu/intel/common/acpi/cpu.asl>
++	#include <southbridge/intel/common/acpi/platform.asl>
++	#include <southbridge/intel/bd82x6x/acpi/globalnvs.asl>
++	#include <southbridge/intel/common/acpi/sleepstates.asl>
++
++	Device (\_SB.PCI0)
++	{
++		#include <northbridge/intel/sandybridge/acpi/sandybridge.asl>
++		#include <drivers/intel/gma/acpi/default_brightness_levels.asl>
++		#include <southbridge/intel/bd82x6x/acpi/pch.asl>
++	}
++}
+diff --git a/src/mainboard/apple/imac12_2/early_init.c b/src/mainboard/apple/imac12_2/early_init.c
+new file mode 100644
+index 00000000000..d9727a150df
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/early_init.c
+@@ -0,0 +1,258 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++
++#include <acpi/acpi.h>
++#include <stdio.h>
++#include <arch/io.h>
++#include <bootblock_common.h>
++#include <console/console.h>
++#include <device/pci_ops.h>
++#include <northbridge/intel/sandybridge/raminit.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++#include "gpuprobe.h"
++#include "s3diag.h"
++
++void mainboard_pre_s3_resume_check(void);
++void mainboard_post_raminit_s3_check(bool s3resume);
++
++static void log_s3_wake_registers(const char *phase)
++{
++	if (!CONFIG(IMAC_DIAGNOSTICS))
++		return;
++
++	const u16 pmbase_raw = pci_read_config16(PCH_LPC_DEV, PMBASE);
++	const u16 pmbase = pmbase_raw & 0xfffc;
++	const u16 gen_pmcon_1 = pci_read_config16(PCH_LPC_DEV, GEN_PMCON_1);
++	const u8 gen_pmcon_2 = pci_read_config8(PCH_LPC_DEV, GEN_PMCON_2);
++	const u16 gen_pmcon_3 = pci_read_config16(PCH_LPC_DEV, GEN_PMCON_3);
++	const u32 etr3 = pci_read_config32(PCH_LPC_DEV, ETR3);
++
++	if (!pmbase) {
++		printk(BIOS_ERR,
++		       "iMac12,2 S3DIAG %s: PMBASE invalid raw=%04x ACPI_CNTL=%02x "
++		       "GEN_PMCON=%04x/%02x/%04x ETR3=%08x\n",
++		       phase, pmbase_raw,
++		       pci_read_config8(PCH_LPC_DEV, ACPI_CNTL), gen_pmcon_1,
++		       gen_pmcon_2, gen_pmcon_3, etr3);
++		return;
++	}
++
++	const u16 pm1_sts = inw(pmbase + PM1_STS);
++	const u16 pm1_en = inw(pmbase + PM1_EN);
++	const u32 pm1_cnt = inl(pmbase + PM1_CNT);
++	const u32 smi_en = inl(pmbase + SMI_EN);
++	const u32 smi_sts = inl(pmbase + SMI_STS);
++	const u16 tco1_sts = inw(pmbase + TCO1_STS);
++	const u16 tco2_sts = inw(pmbase + TCO2_STS);
++	const u16 tco1_cnt = inw(pmbase + TCO1_CNT);
++
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG %s: PMBASE=%04x(raw=%04x) ACPI_CNTL=%02x "
++	       "PM1_STS=%04x WAK=%u RTC=%u PM1_EN=%04x PM1_CNT=%08x "
++	       "SLP_TYP=%u SCI_EN=%u SMI_EN=%08x SMI_STS=%08x\n",
++	       phase, pmbase, pmbase_raw,
++	       pci_read_config8(PCH_LPC_DEV, ACPI_CNTL), pm1_sts,
++	       !!(pm1_sts & WAK_STS), !!(pm1_sts & RTC_STS), pm1_en,
++	       pm1_cnt, (pm1_cnt >> 10) & 7, !!(pm1_cnt & SCI_EN), smi_en,
++	       smi_sts);
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG %s: GEN_PMCON1=%04x GEN_PMCON2=%02x "
++	       "GEN_PMCON3=%04x ETR3=%08x\n",
++	       phase, gen_pmcon_1, gen_pmcon_2, gen_pmcon_3, etr3);
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG-RESET %s: TCO1_STS=%04x TCO2_STS=%04x "
++	       "SECOND_TO=%u TCO1_CNT=%04x TMR_HLT=%u TCO_LOCK=%u "
++	       "SYS_RST=%u\n",
++	       phase, tco1_sts, tco2_sts,
++	       !!(tco2_sts & TCO2_STS_SECOND_TO), tco1_cnt,
++	       !!(tco1_cnt & TCO_TMR_HLT), !!(tco1_cnt & TCO_LOCK),
++	       !!(gen_pmcon_3 & (1 << 9)));
++
++	outb(0x7b, 0x70);
++	const u8 mark7b = inb(0x71);
++	outb(0x7c, 0x70);
++	const u8 mark7c = inb(0x71);
++	outb(0x71, 0x70);
++	const u8 mark71 = inb(0x71);
++	outb(0x6d, 0x70);
++	const u8 smi_n = inb(0x71);
++	outb(0x6e, 0x70);
++	const u8 apmc = inb(0x71);
++	outb(0x00, 0x70);
++	const u8 rtc_s = inb(0x71);
++	outb(0x02, 0x70);
++	const u8 rtc_m = inb(0x71);
++	u8 tele[5];
++	static const u8 tele_idx[5] = { 0x6f, 0x72, 0x73, 0x74, 0x75 };
++	for (int i = 0; i < 5; i++) {
++		outb(tele_idx[i], 0x70);
++		tele[i] = inb(0x71);
++	}
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG %s: wakemark 0x7b=%02x 0x7c=%02x 0x71=%02x "
++	       "smi_n=%d apmc=%02x rtc=%02x:%02x "
++	       "tele gp35seen=%02x pm1=%02x gpe0=%02x gpe1=%02x alive=%02x\n",
++	       phase, mark7b, mark7c, mark71, smi_n, apmc, rtc_m, rtc_s,
++	       tele[0], tele[1], tele[2], tele[4], tele[3]);
++}
++
++const struct southbridge_usb_port mainboard_usb_ports[] = {
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++	{ 1, 0, -1 },
++};
++
++
++/*
++ * RTC-well scrubber (iMac12,2).
++ *
++ * 2026-12-22: S3 stopped working on this board weeks after it had worked,
++ * with the same firmware binary. Powering down never completed (rails stayed
++ * up). The only thing that fixed it was pulling the coin battery, i.e.
++ * clearing the RTC well. Since the last good S3 the board had run dozens of
++ * Apple-firmware experiment builds that write CMOS bytes (power/boot state
++ * the SMC may act on at power-down), plus many forced power-offs. Whatever
++ * they left behind persisted across AC unplugs because the RTC well is
++ * coin-battery powered.
++ *
++ * Defense: on every boot that is not an S3 resume, log the full CMOS RAM to
++ * serial (so a recurrence can be diagnosed instead of wiped by another
++ * battery pull) and then zero every byte coreboot does not own. Bytes kept:
++ *   0x00-0x0d  RTC hardware registers (not RAM)
++ *   0x50, 0x57 gpuretry strap-heal counters, consumed across CF9 resets
++ *   0x90-0xbf gpuprobe tables, rewritten fresh by the probe on every boot
++ * The gpuprobe tables (extended bank) and all diagnostic markers are
++ * re-written during each boot; the pre-scrub dump preserves the previous
++ * boot's values in the serial log.
++ */
++static u8 imac_cmos_read(u8 bank, u8 idx)
++{
++	outb(idx, bank);
++	return inb(bank + 1);
++}
++
++static void imac_cmos_write(u8 bank, u8 idx, u8 val)
++{
++	outb(idx, bank);
++	outb(val, bank + 1);
++}
++
++/*
++ * Zero every CMOS byte coreboot does not own. Kept: 0x50/0x57 (gpuretry
++ * strap-heal counters, consumed across CF9 resets) and 0x90-0xbf
++ * (gpuprobe tables when diagnostics are compiled in).
++ */
++static void imac_cmos_scrub_bytes(void)
++{
++	for (u8 i = 0x0e; i < 0x80; i++) {
++		if (i == 0x50 || i == 0x57)
++			continue;
++		imac_cmos_write(0x70, i, 0);
++	}
++	for (u8 i = 0x80; i != 0x00; i++) {
++		if (i >= 0x90 && i < 0xc0)
++			continue;
++		imac_cmos_write(0x72, i, 0);
++	}
++}
++
++static void imac_cmos_scrub(void)
++{
++	if (!CONFIG(IMAC_DIAGNOSTICS)) {
++		imac_cmos_scrub_bytes();
++		return;
++	}
++
++	printk(BIOS_NOTICE, "iMac12,2 CMOS pre-scrub dump:");
++	for (u8 i = 0x0e; i < 0x80; i += 8) {
++		char line[8 * 4 + 8];
++		char *p = line;
++		p += snprintf(p, 8, "\n %02x: ", i);
++		for (u8 j = 0; j < 8; j++)
++			p += snprintf(p, 4, "%02x ", imac_cmos_read(0x70, i + j));
++		printk(BIOS_NOTICE, "%s", line);
++	}
++	for (u8 i = 0x80; i != 0x00; i += 8) {
++		char line[8 * 4 + 8];
++		char *p = line;
++		p += snprintf(p, 8, "\n %02x: ", i);
++		for (u8 j = 0; j < 8; j++)
++			p += snprintf(p, 4, "%02x ", imac_cmos_read(0x72, i + j));
++		printk(BIOS_NOTICE, "%s", line);
++	}
++	printk(BIOS_NOTICE, "(end of CMOS dump)\n");
++
++	imac_cmos_scrub_bytes();
++	printk(BIOS_NOTICE, "iMac12,2 CMOS scrubbed\n");
++}
++
++void bootblock_mainboard_early_init(void)
++{
++	gpu_probe_bootblock_early();
++	pci_write_config16(PCI_DEV(0, 0x1f, 0), 0x82, 0x3f0f);
++	pci_write_config16(PCI_DEV(0, 0x1f, 0), 0x80, 0x0070);
++}
++
++void bootblock_mainboard_init(void)
++{
++	gpu_probe_bootblock_late();
++	log_s3_wake_registers("bootblock-post-PCH");
++	mainboard_log_pch_visibility("bootblock-post-PCH");
++	if (!acpi_is_wakeup_s3())
++		imac_cmos_scrub();
++}
++
++void mainboard_pre_s3_resume_check(void)
++{
++	gpu_probe_romstage();
++	log_s3_wake_registers("romstage-pre-detect");
++	mainboard_log_pch_visibility("romstage-pre-raminit");
++}
++
++void mainboard_post_raminit_s3_check(bool s3resume)
++{
++	const char *phase = s3resume ? "romstage-post-raminit-s3" :
++				       "romstage-post-raminit-cold";
++	mainboard_log_pch_visibility(phase);
++	mainboard_log_s3_state(phase);
++	mainboard_s3_canary_verify(s3resume);
++}
++
++/*
++ * iMac12,2 has four removable DDR3 SO-DIMM slots.  The autoport dump
++ * showed SPD EEPROMs at the conventional addresses 0x50-0x53.
++ *
++ * Coreboot's Sandy Bridge raminit now consumes an SPD address map instead
++ * of the old mainboard_get_spd() callback generated by autoport.
++ */
++void mb_get_spd_map(struct spd_info *spdi)
++{
++	spdi->addresses[0] = 0x50;
++	spdi->addresses[1] = 0x51;
++	spdi->addresses[2] = 0x52;
++	spdi->addresses[3] = 0x53;
++}
++
++#if !CONFIG(USE_NATIVE_RAMINIT)
++/*
++ * Required by raminit_mrc.c when this board is built with the Intel
++ * System Agent (mrc.bin) blob instead of native raminit. No
++ * board-specific PEI overrides are needed: SPD addresses come from
++ * the devicetree map and southbridge_fill_pei_data() supplies the
++ * USB port configuration.
++ */
++void mainboard_fill_pei_data(struct pei_data *pei_data)
++{
++}
++#endif
+diff --git a/src/mainboard/apple/imac12_2/gma-mainboard.ads b/src/mainboard/apple/imac12_2/gma-mainboard.ads
+new file mode 100644
+index 00000000000..133fde5f0cc
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/gma-mainboard.ads
+@@ -0,0 +1,23 @@
++-- SPDX-License-Identifier: GPL-2.0-or-later
++
++with HW.GFX.GMA;
++with HW.GFX.GMA.Display_Probing;
++
++use HW.GFX.GMA;
++use HW.GFX.GMA.Display_Probing;
++
++private package GMA.Mainboard is
++
++   -- FIXME: check this
++   ports : constant Port_List :=
++     (DP1,
++      DP2,
++      DP3,
++      HDMI1,
++      HDMI2,
++      HDMI3,
++      Analog,
++      LVDS,
++      eDP);
++
++end GMA.Mainboard;
+diff --git a/src/mainboard/apple/imac12_2/gpio.c b/src/mainboard/apple/imac12_2/gpio.c
+new file mode 100644
+index 00000000000..7c21d063f80
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/gpio.c
+@@ -0,0 +1,225 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <southbridge/intel/common/gpio.h>
++
++static const struct pch_gpio_set1 pch_gpio_set1_mode = {
++	.gpio0 = GPIO_MODE_GPIO,
++	.gpio1 = GPIO_MODE_GPIO,
++	.gpio2 = GPIO_MODE_GPIO,
++	.gpio3 = GPIO_MODE_GPIO,
++	.gpio4 = GPIO_MODE_GPIO,
++	.gpio5 = GPIO_MODE_GPIO,
++	.gpio6 = GPIO_MODE_GPIO,
++	.gpio7 = GPIO_MODE_GPIO,
++	.gpio8 = GPIO_MODE_GPIO,
++	.gpio9 = GPIO_MODE_GPIO,
++	.gpio10 = GPIO_MODE_GPIO,
++	.gpio11 = GPIO_MODE_GPIO,
++	.gpio12 = GPIO_MODE_GPIO,
++	.gpio13 = GPIO_MODE_GPIO,
++	.gpio14 = GPIO_MODE_GPIO,
++	.gpio15 = GPIO_MODE_GPIO,
++	.gpio16 = GPIO_MODE_GPIO,
++	.gpio17 = GPIO_MODE_GPIO,
++	.gpio18 = GPIO_MODE_GPIO,
++	.gpio19 = GPIO_MODE_GPIO,
++	.gpio20 = GPIO_MODE_NATIVE,
++	.gpio21 = GPIO_MODE_GPIO,
++	.gpio22 = GPIO_MODE_GPIO,
++	.gpio23 = GPIO_MODE_GPIO,
++	.gpio24 = GPIO_MODE_GPIO,
++	.gpio25 = GPIO_MODE_GPIO,
++	.gpio26 = GPIO_MODE_GPIO,
++	.gpio27 = GPIO_MODE_GPIO,
++	.gpio28 = GPIO_MODE_GPIO,
++	.gpio29 = GPIO_MODE_GPIO,
++	.gpio30 = GPIO_MODE_GPIO,
++	.gpio31 = GPIO_MODE_GPIO,
++};
++
++static const struct pch_gpio_set1 pch_gpio_set1_direction = {
++	.gpio0 = GPIO_DIR_INPUT,
++	.gpio1 = GPIO_DIR_INPUT,
++	.gpio2 = GPIO_DIR_OUTPUT,
++	.gpio3 = GPIO_DIR_INPUT,
++	.gpio4 = GPIO_DIR_INPUT,
++	.gpio5 = GPIO_DIR_INPUT,
++	.gpio6 = GPIO_DIR_INPUT,
++	.gpio7 = GPIO_DIR_INPUT,
++	.gpio8 = GPIO_DIR_INPUT,
++	.gpio9 = GPIO_DIR_INPUT,
++	.gpio10 = GPIO_DIR_INPUT,
++	.gpio11 = GPIO_DIR_INPUT,
++	.gpio12 = GPIO_DIR_OUTPUT,
++	.gpio13 = GPIO_DIR_INPUT,
++	.gpio14 = GPIO_DIR_INPUT,
++	.gpio15 = GPIO_DIR_INPUT,
++	.gpio16 = GPIO_DIR_OUTPUT,
++	.gpio17 = GPIO_DIR_INPUT,
++	.gpio18 = GPIO_DIR_INPUT,
++	.gpio19 = GPIO_DIR_INPUT,
++	.gpio21 = GPIO_DIR_OUTPUT,
++	.gpio22 = GPIO_DIR_OUTPUT,
++	.gpio23 = GPIO_DIR_OUTPUT,
++	.gpio24 = GPIO_DIR_INPUT,
++	.gpio25 = GPIO_DIR_INPUT,
++	.gpio26 = GPIO_DIR_INPUT,
++	.gpio27 = GPIO_DIR_INPUT,
++	.gpio28 = GPIO_DIR_INPUT,
++	.gpio29 = GPIO_DIR_INPUT,
++	.gpio30 = GPIO_DIR_INPUT,
++	.gpio31 = GPIO_DIR_INPUT,
++};
++
++static const struct pch_gpio_set1 pch_gpio_set1_level = {
++	.gpio2 = GPIO_LEVEL_LOW,
++	.gpio12 = GPIO_LEVEL_LOW,
++	.gpio16 = GPIO_LEVEL_LOW,
++	.gpio21 = GPIO_LEVEL_LOW,
++	.gpio22 = GPIO_LEVEL_LOW,
++	.gpio23 = GPIO_LEVEL_HIGH,
++};
++
++static const struct pch_gpio_set1 pch_gpio_set1_reset = {
++	.gpio24 = GPIO_RESET_RSMRST,
++};
++
++static const struct pch_gpio_set1 pch_gpio_set1_invert = {
++	.gpio1 = GPIO_INVERT,
++	.gpio3 = GPIO_INVERT,
++	.gpio4 = GPIO_INVERT,
++	.gpio5 = GPIO_INVERT,
++	.gpio7 = GPIO_INVERT,
++	.gpio11 = GPIO_INVERT,
++	.gpio15 = GPIO_INVERT,
++};
++
++static const struct pch_gpio_set1 pch_gpio_set1_blink = {
++};
++
++static const struct pch_gpio_set2 pch_gpio_set2_mode = {
++	.gpio32 = GPIO_MODE_GPIO,
++	.gpio33 = GPIO_MODE_GPIO,
++	.gpio34 = GPIO_MODE_GPIO,
++	.gpio35 = GPIO_MODE_GPIO,
++	.gpio36 = GPIO_MODE_GPIO,
++	.gpio37 = GPIO_MODE_GPIO,
++	.gpio38 = GPIO_MODE_GPIO,
++	.gpio39 = GPIO_MODE_GPIO,
++	.gpio40 = GPIO_MODE_GPIO,
++	.gpio41 = GPIO_MODE_GPIO,
++	.gpio42 = GPIO_MODE_GPIO,
++	.gpio43 = GPIO_MODE_GPIO,
++	.gpio44 = GPIO_MODE_NATIVE,
++	.gpio45 = GPIO_MODE_NATIVE,
++	.gpio46 = GPIO_MODE_NATIVE,
++	.gpio47 = GPIO_MODE_GPIO,
++	.gpio48 = GPIO_MODE_GPIO,
++	.gpio49 = GPIO_MODE_GPIO,
++	.gpio50 = GPIO_MODE_NATIVE,
++	.gpio51 = GPIO_MODE_NATIVE,
++	.gpio52 = GPIO_MODE_GPIO,
++	.gpio53 = GPIO_MODE_NATIVE,
++	.gpio54 = GPIO_MODE_NATIVE,
++	.gpio55 = GPIO_MODE_NATIVE,
++	.gpio56 = GPIO_MODE_GPIO,
++	.gpio57 = GPIO_MODE_GPIO,
++	.gpio58 = GPIO_MODE_NATIVE,
++	.gpio59 = GPIO_MODE_GPIO,
++	.gpio60 = GPIO_MODE_NATIVE,
++	.gpio61 = GPIO_MODE_NATIVE,
++	.gpio62 = GPIO_MODE_NATIVE,
++	.gpio63 = GPIO_MODE_NATIVE,
++};
++
++static const struct pch_gpio_set2 pch_gpio_set2_direction = {
++	.gpio32 = GPIO_DIR_INPUT,
++	.gpio33 = GPIO_DIR_OUTPUT,
++	.gpio34 = GPIO_DIR_OUTPUT,
++	.gpio35 = GPIO_DIR_INPUT,	/* MXM_GOOD: card power-good status, input to PCH */
++	.gpio36 = GPIO_DIR_INPUT,
++	.gpio37 = GPIO_DIR_OUTPUT,
++	.gpio38 = GPIO_DIR_OUTPUT,
++	.gpio39 = GPIO_DIR_OUTPUT,
++	.gpio40 = GPIO_DIR_INPUT,
++	.gpio41 = GPIO_DIR_INPUT,
++	.gpio42 = GPIO_DIR_OUTPUT,
++	.gpio43 = GPIO_DIR_INPUT,
++	.gpio47 = GPIO_DIR_INPUT,
++	.gpio48 = GPIO_DIR_OUTPUT,
++	.gpio49 = GPIO_DIR_INPUT,
++	.gpio52 = GPIO_DIR_INPUT,
++	.gpio56 = GPIO_DIR_INPUT,
++	.gpio57 = GPIO_DIR_INPUT,
++	.gpio59 = GPIO_DIR_INPUT,
++};
++
++static const struct pch_gpio_set2 pch_gpio_set2_level = {
++	.gpio33 = GPIO_LEVEL_LOW,
++	.gpio34 = GPIO_LEVEL_HIGH,
++	.gpio35 = GPIO_LEVEL_LOW,
++	.gpio37 = GPIO_LEVEL_LOW,
++	.gpio38 = GPIO_LEVEL_LOW,
++	.gpio39 = GPIO_LEVEL_LOW,
++	.gpio42 = GPIO_LEVEL_LOW,
++	.gpio48 = GPIO_LEVEL_HIGH,
++};
++
++static const struct pch_gpio_set2 pch_gpio_set2_reset = {
++};
++
++static const struct pch_gpio_set3 pch_gpio_set3_mode = {
++	.gpio64 = GPIO_MODE_GPIO,
++	.gpio65 = GPIO_MODE_NATIVE,
++	.gpio66 = GPIO_MODE_NATIVE,
++	.gpio67 = GPIO_MODE_NATIVE,
++	.gpio68 = GPIO_MODE_GPIO,
++	.gpio69 = GPIO_MODE_GPIO,
++	.gpio70 = GPIO_MODE_GPIO,
++	.gpio71 = GPIO_MODE_GPIO,
++	.gpio72 = GPIO_MODE_GPIO,
++	.gpio73 = GPIO_MODE_GPIO,
++	.gpio74 = GPIO_MODE_NATIVE,
++	.gpio75 = GPIO_MODE_NATIVE,
++};
++
++static const struct pch_gpio_set3 pch_gpio_set3_direction = {
++	.gpio64 = GPIO_DIR_OUTPUT,
++	.gpio68 = GPIO_DIR_INPUT,
++	.gpio69 = GPIO_DIR_INPUT,
++	.gpio70 = GPIO_DIR_INPUT,
++	.gpio71 = GPIO_DIR_INPUT,
++	.gpio72 = GPIO_DIR_OUTPUT,
++	.gpio73 = GPIO_DIR_INPUT,
++};
++
++static const struct pch_gpio_set3 pch_gpio_set3_level = {
++	.gpio64 = GPIO_LEVEL_LOW,
++	.gpio72 = GPIO_LEVEL_LOW,
++};
++
++static const struct pch_gpio_set3 pch_gpio_set3_reset = {
++};
++
++const struct pch_gpio_map mainboard_gpio_map = {
++	.set1 = {
++		.mode		= &pch_gpio_set1_mode,
++		.direction	= &pch_gpio_set1_direction,
++		.level		= &pch_gpio_set1_level,
++		.blink		= &pch_gpio_set1_blink,
++		.invert		= &pch_gpio_set1_invert,
++		.reset		= &pch_gpio_set1_reset,
++	},
++	.set2 = {
++		.mode		= &pch_gpio_set2_mode,
++		.direction	= &pch_gpio_set2_direction,
++		.level		= &pch_gpio_set2_level,
++		.reset		= &pch_gpio_set2_reset,
++	},
++	.set3 = {
++		.mode		= &pch_gpio_set3_mode,
++		.direction	= &pch_gpio_set3_direction,
++		.level		= &pch_gpio_set3_level,
++		.reset		= &pch_gpio_set3_reset,
++	},
++};
+diff --git a/src/mainboard/apple/imac12_2/gpuprobe.c b/src/mainboard/apple/imac12_2/gpuprobe.c
+new file mode 100644
+index 00000000000..f85aae6130e
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/gpuprobe.c
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Early GPU subsystem-ID probe for the MXM slot investigation.
++ *
++ * The Venus XTX card sometimes fails to load its SPI ROM at power-on
++ * (subsystem ID reads 0000:0000, ROM reads all zeros).  This probe
++ * samples the card's config space at the earliest possible point in
++ * the boot so we can tell whether the failure is present before any
++ * firmware touches the card or develops during the coreboot boot.
++ *
++ * Results are stored in upper CMOS bytes 0x90-0xaf because early
++ * console output is lost (the USB debug dongle is unpowered while the
++ * board is off and takes seconds to re-enumerate).  Ramstage prints
++ * the collected table.
++ */
++
++#include <arch/io.h>
++#include <console/console.h>
++#include <types.h>
++
++/* Raw cf8/cfc config access - identical in every stage, no dependency
++ * on the stage-specific pci_ops API. */
++static u32 gp_cfg_read32(u8 bus, u8 devfn, u8 reg)
++{
++	outl(0x80000000 | ((u32)bus << 16) | ((u32)devfn << 8) | (reg & 0xfc), 0xcf8);
++	return inl(0xcfc);
++}
++
++static void gp_cfg_write8(u8 bus, u8 devfn, u8 reg, u8 val)
++{
++	u32 aligned;
++	u32 shift;
++	outl(0x80000000 | ((u32)bus << 16) | ((u32)devfn << 8) | (reg & 0xfc), 0xcf8);
++	aligned = inl(0xcfc);
++	shift = (reg & 3) * 8;
++	aligned = (aligned & ~(0xffu << shift)) | ((u32)val << shift);
++	outl(0x80000000 | ((u32)bus << 16) | ((u32)devfn << 8) | (reg & 0xfc), 0xcf8);
++	outl(aligned, 0xcfc);
++}
++
++#define CMOS_GPU_BASE 0x90
++
++void gpu_probe_bootblock_early(void);
++void gpu_probe_bootblock_late(void);
++void gpu_probe_romstage(void);
++void gpu_probe_report(void);
++
++/* rdtsc without pulling in extra deps */
++static inline u64 gp_rdtsc(void)
++{
++	u32 lo, hi;
++	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
++	return ((u64)hi << 32) | lo;
++}
++
++static void cmos_write8(u8 val, u8 addr)
++{
++	outb(addr, 0x72);
++	outb(val, 0x73);
++}
++
++static u8 cmos_read8(u8 addr)
++{
++	outb(addr, 0x72);
++	return inb(0x73);
++}
++
++/*
++ * Poll the GPU at 01:00.0.  The root port 00:01.0 needs secondary bus
++ * numbers before type-1 config cycles reach the card; program them
++ * like early PCI scanning does.
++ */
++static void gpu_probe_once(int slot)
++{
++	const u8 rp_devfn = 1 << 3;   /* 00:01.0 PEG root port devfn */
++	const u8 gpu_devfn = 0;       /* 01:00.0 MXM card devfn */
++
++	u64 t0 = gp_rdtsc();
++	u32 vendev = 0;
++	u64 tvalid = 0;
++	int polls = 0;
++
++	/* root port present? */
++	if (gp_cfg_read32(0, rp_devfn, 0) == 0xffffffff) {
++		vendev = 0xfffffffe; /* marker: no root port */
++	} else {
++		/* bus 0 -> secondary 1, subordinate 1 */
++		gp_cfg_write8(0, rp_devfn, 0x18, 0);
++		gp_cfg_write8(0, rp_devfn, 0x19, 1);
++		gp_cfg_write8(0, rp_devfn, 0x1a, 1);
++
++		/* poll up to ~2s for a non-ff vendor */
++		while (polls < 2000) {
++			vendev = gp_cfg_read32(1, gpu_devfn, 0);
++			polls++;
++			if (vendev != 0xffffffff && vendev != 0) {
++				tvalid = gp_rdtsc();
++				break;
++			}
++			/* ~1ms spin: rough rdtsc-based delay, assume ~2-3GHz */
++			u64 tend = gp_rdtsc() + 2500000ULL;
++			while (gp_rdtsc() < tend)
++				;
++		}
++	}
++
++	u32 subsys = 0xffffffff;
++	u32 rombar = 0;
++	if (vendev != 0xffffffff && vendev != 0 && vendev != 0xfffffffe) {
++		subsys = gp_cfg_read32(1, gpu_devfn, 0x2c);
++		rombar = gp_cfg_read32(1, gpu_devfn, 0x30);
++	}
++	u64 tdone = gp_rdtsc();
++
++	/* GPIO35 (MXM_GOOD) input level if GPIO base is programmed */
++	u16 gpio_base = (u16)(gp_cfg_read32(0, 0x1f << 3, 0x48) & 0xfffc);
++	u8 gpiobase_valid = gpio_base != 0 && gpio_base != 0xfffc;
++	u32 gpio_lvl2 = 0;
++	if (gpiobase_valid)
++		gpio_lvl2 = inl(gpio_base + 0x38); /* GPI_LVL2: GPIOs 32-63 */
++
++	/* persist: slot*16 bytes at CMOS_GPU_BASE */
++	u8 base = CMOS_GPU_BASE + slot * 16;
++	cmos_write8(0x47, base + 0);                    /* 'G' magic */
++	cmos_write8((u8)(vendev), base + 1);
++	cmos_write8((u8)(vendev >> 8), base + 2);
++	cmos_write8((u8)(vendev >> 16), base + 3);
++	cmos_write8((u8)(vendev >> 24), base + 4);
++	cmos_write8((u8)(subsys), base + 5);
++	cmos_write8((u8)(subsys >> 8), base + 6);
++	cmos_write8((u8)(subsys >> 16), base + 7);
++	cmos_write8((u8)(subsys >> 24), base + 8);
++	/* tsc delta to valid in units of ~2.5M ticks (~1ms) - clamp */
++	u32 dvalid = tvalid ? (u32)((tvalid - t0) / 2500000ULL) : 0xffff;
++	u32 ddone = (u32)((tdone - t0) / 2500000ULL);
++	cmos_write8((u8)dvalid, base + 9);
++	cmos_write8((u8)(dvalid >> 8), base + 10);
++	cmos_write8((u8)ddone, base + 11);
++	cmos_write8((u8)(ddone >> 8), base + 12);
++	cmos_write8((u8)polls, base + 13);
++	cmos_write8((gpio_lvl2 >> 3) & 1, base + 14); /* gpio35 = set2 bit3 */
++	cmos_write8(gpiobase_valid ? 1 : 0, base + 15);
++
++	printk(BIOS_NOTICE, "iMac12,2 GPUPROBE slot%d: vendev=%08x subsys=%08x "
++	       "rombar=%08x dvalid=%ums ddone=%ums polls=%d gpio35in=%u gpiobase=%04x\n",
++	       slot, vendev, subsys, rombar, dvalid, ddone, polls,
++	       (gpio_lvl2 >> 3) & 1, gpio_base);
++}
++
++void gpu_probe_bootblock_early(void)
++{
++	/* Count bootblock executions; CMOS persists across warm resets,
++	 * so if this increments by more than 1 per power-on trial the
++	 * platform is resetting mid-boot. */
++	cmos_write8(cmos_read8(0x8f) + 1, 0x8f);
++	gpu_probe_once(0);
++}
++
++void gpu_probe_bootblock_late(void)
++{
++	gpu_probe_once(1);
++}
++
++void gpu_probe_romstage(void)
++{
++	gpu_probe_once(2);
++}
++
++/* print the stored table - call from ramstage where console is reliable */
++void gpu_probe_report(void)
++{
++	for (int slot = 0; slot < 3; slot++) {
++		u8 base = CMOS_GPU_BASE + slot * 16;
++		if (cmos_read8(base) != 0x47) {
++			printk(BIOS_NOTICE, "iMac12,2 GPUPROBE-REPORT slot%d: no data\n", slot);
++			continue;
++		}
++		u32 vendev = cmos_read8(base + 1) | (cmos_read8(base + 2) << 8) |
++			     ((u32)cmos_read8(base + 3) << 16) | ((u32)cmos_read8(base + 4) << 24);
++		u32 subsys = cmos_read8(base + 5) | (cmos_read8(base + 6) << 8) |
++			     ((u32)cmos_read8(base + 7) << 16) | ((u32)cmos_read8(base + 8) << 24);
++		u32 dvalid = cmos_read8(base + 9) | (cmos_read8(base + 10) << 8);
++		u32 ddone = cmos_read8(base + 11) | (cmos_read8(base + 12) << 8);
++		u8 polls = cmos_read8(base + 13);
++		u8 gpio35 = cmos_read8(base + 14);
++		u8 gbvalid = cmos_read8(base + 15);
++		printk(BIOS_NOTICE, "iMac12,2 GPUPROBE-REPORT slot%d: vendev=%08x "
++		       "subsys=%08x dvalid=%ums ddone=%ums polls=%u gpio35in=%u gbvalid=%u\n",
++		       slot, vendev, subsys, dvalid, ddone, polls, gpio35, gbvalid);
++	}
++	printk(BIOS_NOTICE, "iMac12,2 GPUPROBE-REPORT: bootblock-exec-count=%u\n",
++	       cmos_read8(0x8f));
++	/* live sample now */
++	gpu_probe_once(3);
++}
+diff --git a/src/mainboard/apple/imac12_2/gpuprobe.h b/src/mainboard/apple/imac12_2/gpuprobe.h
+new file mode 100644
+index 00000000000..de4e736adce
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/gpuprobe.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef MAINBOARD_APPLE_IMAC12_2_GPUPROBE_H
++#define MAINBOARD_APPLE_IMAC12_2_GPUPROBE_H
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++
++void gpu_probe_bootblock_early(void);
++void gpu_probe_bootblock_late(void);
++void gpu_probe_romstage(void);
++void gpu_probe_report(void);
++
++#else /* gpuprobe.c is not compiled into production builds */
++
++static inline void gpu_probe_bootblock_early(void) { }
++static inline void gpu_probe_bootblock_late(void) { }
++static inline void gpu_probe_romstage(void) { }
++static inline void gpu_probe_report(void) { }
++
++#endif
++
++#endif
+diff --git a/src/mainboard/apple/imac12_2/gpuretry.c b/src/mainboard/apple/imac12_2/gpuretry.c
+new file mode 100644
+index 00000000000..3038f1a3c9e
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/gpuretry.c
+@@ -0,0 +1,184 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <arch/io.h>
++#include <southbridge/intel/common/pmutil.h>
++#include <southbridge/intel/common/pmbase.h>
++#include <acpi/acpi.h>
++#include <cf9_reset.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <northbridge/intel/sandybridge/sandybridge.h>
++#include <types.h>
++#include "imac_diag.h"
++
++/*
++ * Venus XTX strap self-heal.
++ *
++ * The MXM GPU re-latches its ROM-based straps on every platform reset.
++ * When that goes wrong the card still enumerates, but its subsystem ID
++ * reads 0, the ROM BAR is unreadable and BAR0 shrinks to 128 MiB. Seen on
++ * 820-3126 on every warm reboot taken after the OS had been driving the
++ * card for more than a few minutes, and it then survives further warm
++ * reboots, S5 power-offs (clean or forced), an OS S3 cycle and a CF9 full
++ * reset.
++ *
++ * What clears it is one more platform reset issued here, about a second
++ * after the previous one and before anything has touched the card. (The
++ * first version of this file went through an elaborate "S5 + RTC wake"
++ * that really entered S3 and came back as a bogus S3 resume; the part of
++ * it that worked was the system_reset() the failed resume ended in.)
++ *
++ * Bounded by a CMOS counter so a card that never recovers cannot loop;
++ * after that the boot continues on the CBFS VBIOS / embedded GOP
++ * fallbacks. Skipped on S3 resume.
++ */
++
++#define PEG_DEV			PCI_DEV(0, 1, 0)
++#define GPU_DEV			PCI_DEV(1, 0, 0)
++#define PCI_SECONDARY_BUS	0x19
++#define PCI_SUBORDINATE_BUS	0x1a
++#define PCI_SUBSYS		0x2c
++
++#define CMOS_STRAP_TRIES	0x50	/* free byte; s3diag owns 0x72-0x7f */
++#define STRAP_MAX_TRIES		4
++
++enum strap_state { STRAP_GOOD, STRAP_BAD, STRAP_ABSENT };
++
++static enum strap_state gpu_strap_state(void)
++{
++	/* Open the PEG port's bus window for a type-1 config read. */
++	pci_write_config8(PEG_DEV, PCI_SECONDARY_BUS, 1);
++	pci_write_config8(PEG_DEV, PCI_SUBORDINATE_BUS, 1);
++
++	/* Link training was kicked off in systemagent_early_init(); allow
++	 * the PCIe-spec 100 ms for the endpoint to answer. While the link
++	 * is still training the config read can return partially-formed
++	 * garbage (e.g. 0x6822 -- half of this card's 0x6821 device ID),
++	 * which the old "any non-ffffffff" test accepted as an endpoint;
++	 * the follow-on subsys read then saw 0 and falsely declared bad
++	 * straps. Require a known vendor ID, stable across two reads. */
++	u32 vendor = 0xffffffff, prev = 0;
++	for (int i = 0; i < 200; i++) {
++		vendor = pci_read_config32(GPU_DEV, PCI_VENDOR_ID);
++		const u16 vid = vendor & 0xffff;
++		if ((vid == 0x1002 || vid == 0x10de) && vendor == prev)
++			break;
++		prev = vendor;
++		udelay(500);
++	}
++	imac_flag(IMAC_F_STRAP_CHECKED);
++	const u16 vid = vendor & 0xffff;
++	if (!vendor || vendor == 0xffffffff ||
++	    (vid != 0x1002 && vid != 0x10de)) {
++		printk(BIOS_INFO, "PEG: no usable endpoint (vendev=%08x), no GPU fitted\n",
++		       vendor);
++		imac_flag(IMAC_F_NO_ENDPOINT);
++		return STRAP_ABSENT;
++	}
++
++	/* Subsys can lag behind the vendor ID on a slow endpoint; give it
++	 * its own settle window before calling the straps bad. */
++	u32 subsys = 0;
++	for (int i = 0; i < 40; i++) {
++		subsys = pci_read_config32(GPU_DEV, PCI_SUBSYS);
++		if (subsys && subsys != 0xffffffff)
++			break;
++		udelay(500);
++	}
++	printk(BIOS_INFO, "PEG GPU: vendor=%08x subsys=%08x\n", vendor, subsys);
++	imac_set(3, subsys & 0xff);
++	if (!subsys || subsys == 0xffffffff) {
++		imac_flag(IMAC_F_STRAP_BAD);
++		return STRAP_BAD;
++	}
++	return STRAP_GOOD;
++}
++
++/*
++ * The MXM rail is an S0 rail, so the card powers up again on every S3
++ * resume, and it comes back with bad straps just like after a warm reboot.
++ * Linux then resumes radeon with the state it probed at boot (256 MiB
++ * aperture) on a card that now decodes 128 MiB: CPU access to the upper
++ * half of visible VRAM silently goes nowhere.
++ *
++ * Re-latch here as well. This runs before raminit, so DRAM is still in
++ * self-refresh; the board's DRAM-reset isolation gate (GPIO28, the same
++ * one the sleep SMI drives) is closed again so the reset cannot reach the
++ * DIMMs, and SLP_TYP is put back to S3 so the next pass resumes again.
++ */
++#define CMOS_S3_STRAP_TRIES	0x57
++#define S3_STRAP_MAX_TRIES	2
++#define DRAM_RESET_GATE		28
++
++static void gpu_s3_resume_heal(void)
++{
++	const u8 tries = imac_cmos_rd(CMOS_S3_STRAP_TRIES);
++	const enum strap_state st = gpu_strap_state();
++
++	if (st != STRAP_BAD) {
++		if (tries)
++			imac_cmos_wr(CMOS_S3_STRAP_TRIES, 0);
++		return;
++	}
++	if (!CONFIG(IMAC_GPU_STRAP_HEAL_S3) || tries >= S3_STRAP_MAX_TRIES) {
++		printk(BIOS_WARNING, "GPU strap bad on S3 resume, continuing\n");
++		if (tries)
++			imac_cmos_wr(CMOS_S3_STRAP_TRIES, 0);
++		return;
++	}
++
++	printk(BIOS_WARNING, "GPU strap bad on S3 resume (try %u/%u): reset, DRAM held\n",
++	       tries + 1, S3_STRAP_MAX_TRIES);
++	imac_cmos_wr(CMOS_S3_STRAP_TRIES, tries + 1);
++	imac_set(2, 0x80 | (tries + 1));
++	imac_flag(IMAC_F_HEAL_RESET);
++
++	pci_and_config8(PCI_DEV(0, 0x1f, 0), 0x4c, ~0x01);	/* GPIO lockdown off */
++	const u16 gpiob = pci_read_config16(PCI_DEV(0, 0x1f, 0), 0x48) & 0xfffe;
++	for (int t = 0; t < 8; t++) {
++		outl(inl(gpiob + 0x00) | (1u << DRAM_RESET_GATE), gpiob + 0x00);
++		outl(inl(gpiob + 0x0c) & ~(1u << DRAM_RESET_GATE), gpiob + 0x0c);
++		outl(inl(gpiob + 0x04) & ~(1u << DRAM_RESET_GATE), gpiob + 0x04);
++		if (!((inl(gpiob + 0x04) >> DRAM_RESET_GATE) & 1) &&
++		    !((inl(gpiob + 0x0c) >> DRAM_RESET_GATE) & 1))
++			break;
++	}
++
++	const u32 pm1_cnt = read_pmbase32(PM1_CNT);
++	write_pmbase32(PM1_CNT, (pm1_cnt & ~SLP_TYP) | (SLP_TYP_S3 << SLP_TYP_SHIFT));
++	system_reset();
++}
++
++void mainboard_early_init(bool s3resume)
++{
++	if (s3resume) {
++		gpu_s3_resume_heal();
++		return;
++	}
++
++	const u8 tries = imac_cmos_rd(CMOS_STRAP_TRIES);
++	const enum strap_state st = gpu_strap_state();
++
++	if (st != STRAP_BAD) {
++		if (tries)
++			imac_cmos_wr(CMOS_STRAP_TRIES, 0);
++		return;
++	}
++
++	if (!CONFIG(IMAC_GPU_STRAP_HEAL) || tries >= STRAP_MAX_TRIES) {
++		printk(BIOS_WARNING, "GPU strap bad, %s: continuing on the VBIOS fallbacks\n",
++		       CONFIG(IMAC_GPU_STRAP_HEAL) ? "resets exhausted" : "self-heal disabled");
++		if (tries)
++			imac_cmos_wr(CMOS_STRAP_TRIES, 0);
++		return;
++	}
++
++	printk(BIOS_WARNING, "GPU strap bad (try %u/%u): platform reset to re-latch\n",
++	       tries + 1, STRAP_MAX_TRIES);
++	imac_cmos_wr(CMOS_STRAP_TRIES, tries + 1);
++	imac_set(2, tries + 1);
++	imac_flag(IMAC_F_HEAL_RESET);
++	system_reset();
++}
+diff --git a/src/mainboard/apple/imac12_2/hda_verb.c b/src/mainboard/apple/imac12_2/hda_verb.c
+new file mode 100644
+index 00000000000..a77118aac17
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/hda_verb.c
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <device/azalia_device.h>
++#include <types.h>
++
++/*
++ * AppleHDA keys on the codec subsystem ID Apple firmware programs:
++ * 0x106b2000 = iMac12,2 (820-2828), 0x106b0900 = iMac12,1 (820-3126).
++ */
++#if CONFIG(IMAC_VARIANT_820_3126)
++#define CS4206_SUBSYSTEM_ID 0x106b0900
++#else
++#define CS4206_SUBSYSTEM_ID 0x106b2000
++#endif
++
++static const u32 cirrus_logic_cs4206_verbs[] = {
++	AZALIA_SUBVENDOR(0, CS4206_SUBSYSTEM_ID),
++	AZALIA_PIN_CFG(0, 0x09, 0x90100140),
++	AZALIA_PIN_CFG(0, 0x0a, 0x002b4050),
++	AZALIA_PIN_CFG(0, 0x0b, 0x90100142),
++	AZALIA_PIN_CFG(0, 0x0c, 0x008b3020),
++	AZALIA_PIN_CFG(0, 0x0d, 0x90a00110),
++	AZALIA_PIN_CFG(0, 0x0e, 0x400000f0),
++	AZALIA_PIN_CFG(0, 0x0f, 0x00cbe030),
++	AZALIA_PIN_CFG(0, 0x10, 0x004be060),
++	AZALIA_PIN_CFG(0, 0x12, 0x400000f0),
++	AZALIA_PIN_CFG(0, 0x15, 0x400000f0),
++	/*
++	 * Codec GPIOs 2/3 drive the headphone and speaker amps (as in Linux's
++	 * iMac quirk); Apple firmware leaves them enabled as outputs with the
++	 * speaker amp on (read back under Linux on 820-3126). Do the same.
++	 */
++	0x0017160c,	/* AFG: GPIO enable mask = GPIO2|GPIO3 */
++	0x0017170c,	/* AFG: GPIO direction = output */
++	0x00171508,	/* AFG: GPIO data = speaker amp (GPIO3) on */
++	0x00171508,
++	/*
++	 * CS4206 vendor processing widget 0x11: leave it as Apple firmware does
++	 * on 820-3126 (read back with snd_hda_intel probe_only=1): processing
++	 * off, DAC cfg 0x106a, ADC cfg 0x000a, beep cfg 0x0007.
++	 */
++	0x01150003,	/* 0x11 SET_COEF_INDEX IDX_DAC_CFG */
++	0x0114106a,	/* 0x11 SET_PROC_COEF 0x106a */
++	0x01150002,	/* 0x11 SET_COEF_INDEX IDX_ADC_CFG */
++	0x0114000a,	/* 0x11 SET_PROC_COEF 0x000a */
++	0x01150004,	/* 0x11 SET_COEF_INDEX IDX_BEEP_CFG */
++	0x01140007,	/* 0x11 SET_PROC_COEF 0x0007 */
++	0x01170300,	/* 0x11 SET_PROC_STATE 0 */
++	0x01170300,	/* (pads to a multiple of 4) */
++};
++
++const u32 pc_beep_verbs[0] = {};
++
++struct azalia_codec mainboard_azalia_codecs[] = {
++	{
++		.name         = "Cirrus Logic CS4206",
++		.vendor_id    = 0x10134206,
++		.subsystem_id = CS4206_SUBSYSTEM_ID,
++		.address      = 0,
++		.verbs        = cirrus_logic_cs4206_verbs,
++		.verb_count   = ARRAY_SIZE(cirrus_logic_cs4206_verbs),
++	},
++	{ /* terminator */ }
++};
++
++AZALIA_ARRAY_SIZES;
+diff --git a/src/mainboard/apple/imac12_2/imac_diag.h b/src/mainboard/apple/imac12_2/imac_diag.h
+new file mode 100644
+index 00000000000..f22f6d935ef
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/imac_diag.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef IMAC_DIAG_H
++#define IMAC_DIAG_H
++
++#include <arch/io.h>
++#include <types.h>
++
++/*
++ * Hang-hunt breadcrumbs in RTC CMOS (survive a forced power-off).
++ *  0x51/0x52  latest marker of the current boot (0x52 == 0xe0: step code)
++ *  0x53/0x54  latest marker of the previous boot
++ *  0x55       boots since Linux last cleared it
++ *  0x58..0x6b five 4-byte per-boot records: marker, flags, tries, subsys-lo
++ */
++#define IMAC_CMOS_LAST	0x51
++#define IMAC_CMOS_PREV	0x53
++#define IMAC_CMOS_BOOTS	0x55
++#define IMAC_CMOS_RING	0x58
++#define IMAC_RING_SLOTS	5
++
++#define IMAC_F_S3RESUME		0x01
++#define IMAC_F_STRAP_CHECKED	0x02
++#define IMAC_F_STRAP_BAD	0x04
++#define IMAC_F_NO_ENDPOINT	0x08
++#define IMAC_F_HEAL_RESET	0x10
++
++static inline u8 imac_cmos_rd(u8 idx)
++{
++	outb(idx, 0x70);
++	return inb(0x71);
++}
++
++static inline void imac_cmos_wr(u8 idx, u8 val)
++{
++	outb(idx, 0x70);
++	outb(val, 0x71);
++}
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++
++static inline u8 imac_slot(void)
++{
++	u8 n = imac_cmos_rd(IMAC_CMOS_BOOTS);
++	if (n == 0)
++		n = 1;
++	if (n > IMAC_RING_SLOTS)
++		n = IMAC_RING_SLOTS;
++	return IMAC_CMOS_RING + (n - 1) * 4;
++}
++
++static inline void imac_step(u8 code)
++{
++	imac_cmos_wr(IMAC_CMOS_LAST, code);
++	imac_cmos_wr(IMAC_CMOS_LAST + 1, 0xe0);
++	imac_cmos_wr(imac_slot(), code);
++}
++
++static inline void imac_flag(u8 bits)
++{
++	const u8 s = imac_slot() + 1;
++	imac_cmos_wr(s, imac_cmos_rd(s) | bits);
++}
++
++static inline void imac_set(u8 off, u8 val)
++{
++	imac_cmos_wr(imac_slot() + off, val);
++}
++
++#else /* !CONFIG(IMAC_DIAGNOSTICS): breadcrumbs compile to nothing */
++
++static inline void imac_step(u8 code) { (void)code; }
++static inline void imac_flag(u8 bits) { (void)bits; }
++static inline void imac_set(u8 off, u8 val) { (void)off; (void)val; }
++
++#endif
++
++#endif
+diff --git a/src/mainboard/apple/imac12_2/mainboard.c b/src/mainboard/apple/imac12_2/mainboard.c
+new file mode 100644
+index 00000000000..ffeb6f48f99
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/mainboard.c
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <arch/io.h>
++#include <bootstate.h>
++#include <delay.h>
++#include <device/device.h>
++#include <device/pci.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <device/pciexp.h>
++#include <drivers/intel/gma/int15.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++#include "s3diag.h"
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++static void mainboard_s3diag_ramstage_entry(void *unused)
++{
++	(void)unused;
++	mainboard_log_pch_visibility("ramstage-pre-device");
++}
++
++BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY,
++			      mainboard_s3diag_ramstage_entry, NULL);
++#endif
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++void mainboard_pciexp_scan_bus_diag(const struct device *dev, const char *phase)
++{
++	u16 cap;
++
++	if (!acpi_is_wakeup_s3() || dev->path.type != DEVICE_PATH_PCI ||
++	    !dev->upstream || dev->upstream->secondary != 0 ||
++	    dev->path.pci.devfn != PCI_DEVFN(1, 0))
++		return;
++
++	cap = pci_find_capability(dev, PCI_CAP_ID_PCIE);
++	if (!cap) {
++		printk(BIOS_NOTICE,
++		       "iMac12,2 S3DIAG-PEG %s: 00:01.0 PCIe capability missing\n",
++		       phase);
++		return;
++	}
++
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG-PEG %s: CAP=%02x DEVCAP=%08x DEVCTL=%04x "
++	       "LNKCAP=%08x LNKCTL=%04x LNKSTA=%04x\n",
++	       phase, cap, pci_read_config32(dev, cap + PCI_EXP_DEVCAP),
++	       pci_read_config16(dev, cap + PCI_EXP_DEVCTL),
++	       pci_read_config32(dev, cap + PCI_EXP_LNKCAP),
++	       pci_read_config16(dev, cap + PCI_EXP_LNKCTL),
++	       pci_read_config16(dev, cap + PCI_EXP_LNKSTA));
++}
++#endif
++
++/*
++ * Replicates Apple's XRPE power-on sequence for the Light Ridge
++ * Thunderbolt switch behind PCH RP5 (raw devfn 1c.4, remapped to
++ * 1c.1 later by port coalescing): rail off, rail on, ~2 s for the
++ * chip's internal firmware to boot, then release the link. Without
++ * the power-cycle + boot delay the chip enumerates half-initialised
++ * and wedges the PCIe fabric ~1 min after boot.
++ */
++static void tb_lightridge_poweron(void)
++{
++	struct device *rp = pcidev_on_root(0x1c, 4);
++	struct device *lpc = pcidev_on_root(0x1f, 0);
++	u32 lvl;
++
++	if (!rp || !lpc)
++		return;
++
++	const u16 gpiob = pci_read_config16(lpc, 0x48) & 0xfffe;
++
++	if (!gpiob)
++		return;
++
++	printk(BIOS_INFO, "iMac12,2: XRPE-equivalent TB power-on\n");
++
++	pci_or_config16(rp, 0x40 + PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD);
++	lvl = inl(gpiob + 0x0c);
++	outl(lvl & ~(1 << 23), gpiob + 0x0c);
++	mdelay(500);
++	outl(lvl | (1 << 23), gpiob + 0x0c);
++	mdelay(2100);
++
++	pci_and_config8(rp, 0x84, ~0x03);
++	pci_and_config16(rp, 0x40 + PCI_EXP_LNKCTL, ~PCI_EXP_LNKCTL_LD);
++	mdelay(1000);
++}
++
++static void mainboard_enable(struct device *dev)
++{
++	/* FIXME: fix these values. */
++	install_intel_vga_int15_handler(GMA_INT15_ACTIVE_LFP_INT_LVDS,
++					GMA_INT15_PANEL_FIT_DEFAULT,
++					GMA_INT15_BOOT_DISPLAY_DEFAULT, 0);
++
++	tb_lightridge_poweron();
++}
++
++struct chip_operations mainboard_ops = {
++	.enable_dev = mainboard_enable,
++};
+diff --git a/src/mainboard/apple/imac12_2/pegfix.c b/src/mainboard/apple/imac12_2/pegfix.c
+new file mode 100644
+index 00000000000..e1888083567
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/pegfix.c
+@@ -0,0 +1,135 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <bootstate.h>
++#include <console/console.h>
++#include <delay.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <types.h>
++
++/*
++ * PEG link fixups replicating the Apple firmware's programming of the
++ * 00:01.0 root port and the MXM GPU behind it, diffed from a booted
++ * Apple-firmware lspci config-space capture.
++ *
++ * 1. Slot power limit. Apple writes SLTCAP SPLV=75 (scale 1.0, i.e.
++ *    75 W, the MXM 3.0 slot budget) on the root port, which makes the
++ *    port emit a Set_Slot_Power_Limit message the endpoint captures
++ *    into its DEVCAP. coreboot leaves the fields at zero, so the GPU
++ *    never learns its power budget. Verified on the bench machine:
++ *    writing the root port SLTCAP live flipped the GPU DEVCAP from
++ *    0x00008fa1 to 0x012c8fa1, byte-identical to the Apple capture.
++ *
++ * 2. ASPM. coreboot enables L0s+L1 on the link (CONFIG_PCIEXP_ASPM is
++ *    force-selected by the bd82x6x southbridge and cannot be unset).
++ *    Apple's firmware leaves ASPM disabled on this link (LNKCTL 0x40,
++ *    common-clock only). The kernel's pcie_aspm=off does NOT clear
++ *    firmware-enabled ASPM, so it has to be undone here.
++ *
++ * 3. Max_Payload_Size. coreboot's scan bumps MPS to 256 on the link;
++ *    Apple leaves the default 128. Matched for exactness.
++ */
++
++#define PEG_DEV		PCI_DEV(0, 1, 0)
++#define GPU_DEV		PCI_DEV(1, 0, 0)
++#define GPU_AUDIO_DEV	PCI_DEV(1, 0, 1)
++
++/* PCIe cap offsets not in pci_def.h */
++#define PEG_LNKCAP2	44	/* Link Capabilities 2 */
++#define PEG_LNKCTL2	48	/* Link Control 2: bits 0-3 = target speed */
++#define PEG_LNKSTA2	50	/* Link Status 2 */
++
++/* Gen1 = 1, Gen2 = 2, Gen3 = 3 */
++#define PEG_TARGET_SPEED	0
++
++/* Apple capture: 00:01.0 SLTCAP = 0x000c2580 (SPLV 75, scale 1.0) */
++#define APPLE_SLTCAP	0x000c2580
++
++static u16 find_pcie_cap(pci_devfn_t dev)
++{
++	u8 pos = pci_s_read_config8(dev, 0x34) & ~3;
++	int i;
++
++	for (i = 0; i < 48 && pos >= 0x40; i++) {
++		if (pci_s_read_config8(dev, pos) == PCI_CAP_ID_PCIE)
++			return pos;
++		pos = pci_s_read_config8(dev, pos + 1) & ~3;
++	}
++	return 0;
++}
++
++static void clear_aspm_and_mps(pci_devfn_t dev, u16 cap, const char *name)
++{
++	u16 lnkctl = pci_s_read_config16(dev, cap + PCI_EXP_LNKCTL);
++	u16 devctl = pci_s_read_config16(dev, cap + PCI_EXP_DEVCTL);
++	u16 new_lnkctl = lnkctl & ~3;
++	u16 new_devctl = devctl & ~PCI_EXP_DEVCTL_PAYLOAD;
++
++	if (new_lnkctl != lnkctl)
++		pci_s_write_config16(dev, cap + PCI_EXP_LNKCTL, new_lnkctl);
++	if (new_devctl != devctl)
++		pci_s_write_config16(dev, cap + PCI_EXP_DEVCTL, new_devctl);
++
++	printk(BIOS_INFO, "iMac12,2 PEGFIX %s: LNKCTL %04x->%04x DEVCTL %04x->%04x\n",
++	       name, lnkctl, pci_s_read_config16(dev, cap + PCI_EXP_LNKCTL),
++	       devctl, pci_s_read_config16(dev, cap + PCI_EXP_DEVCTL));
++}
++
++static void peg_gpu_apple_match(void *unused)
++{
++	u16 rp_cap, gpu_cap, audio_cap;
++	u32 sltcap;
++
++	(void)unused;
++
++	if ((pci_s_read_config32(GPU_DEV, 0) & 0xffff) != 0x1002)
++		return;
++
++	rp_cap = find_pcie_cap(PEG_DEV);
++	gpu_cap = find_pcie_cap(GPU_DEV);
++	audio_cap = find_pcie_cap(GPU_AUDIO_DEV);
++
++	if (!rp_cap || !gpu_cap)
++		return;
++
++	/* 1. Slot power limit 75 W; the write emits Set_Slot_Power_Limit. */
++	pci_s_write_config32(PEG_DEV, rp_cap + PCI_EXP_SLTCAP, APPLE_SLTCAP);
++	sltcap = pci_s_read_config32(PEG_DEV, rp_cap + PCI_EXP_SLTCAP);
++	printk(BIOS_INFO, "iMac12,2 PEGFIX rootport: SLTCAP=%08x GPU DEVCAP=%08x\n",
++	       sltcap, pci_s_read_config32(GPU_DEV, gpu_cap + PCI_EXP_DEVCAP));
++
++	/* 2+3. ASPM off, MPS 128 on all three link partners. */
++	clear_aspm_and_mps(PEG_DEV, rp_cap, "rootport");
++	clear_aspm_and_mps(GPU_DEV, gpu_cap, "gpu");
++	if (audio_cap)
++		clear_aspm_and_mps(GPU_AUDIO_DEV, audio_cap, "gpu-audio");
++
++	/*
++	 * 4. EXPERIMENT: force the link to Gen1. The XT card dies instantly
++	 * and silently whenever the display engine spins up under coreboot;
++	 * the link runs at 8 GT/s where Apple's environment is stable with
++	 * the same card. Gen1 is maximal signal-integrity margin: if the
++	 * deaths stop, the killer is link quality, not power sequencing.
++	 */
++#if PEG_TARGET_SPEED
++	{
++		u16 ctl2 = pci_s_read_config16(PEG_DEV, rp_cap + PEG_LNKCTL2);
++		u16 lnkctl;
++
++		pci_s_write_config16(PEG_DEV, rp_cap + PEG_LNKCTL2,
++				     (ctl2 & ~0xf) | PEG_TARGET_SPEED);
++		lnkctl = pci_s_read_config16(PEG_DEV, rp_cap + PCI_EXP_LNKCTL);
++		pci_s_write_config16(PEG_DEV, rp_cap + PCI_EXP_LNKCTL,
++				     lnkctl | PCI_EXP_LNKCTL_RL);
++		mdelay(100);
++
++		printk(BIOS_INFO,
++		       "iMac12,2 PEGFIX genforce: LNKCTL2 %04x->%04x root LNKSTA=%04x gpu LNKSTA=%04x\n",
++		       ctl2, pci_s_read_config16(PEG_DEV, rp_cap + PEG_LNKCTL2),
++		       pci_s_read_config16(PEG_DEV, rp_cap + PCI_EXP_LNKSTA),
++		       pci_s_read_config16(GPU_DEV, gpu_cap + PCI_EXP_LNKSTA));
++	}
++#endif
++}
++
++BOOT_STATE_INIT_ENTRY(BS_POST_DEVICE, BS_ON_ENTRY, peg_gpu_apple_match, NULL);
+diff --git a/src/mainboard/apple/imac12_2/s3diag.c b/src/mainboard/apple/imac12_2/s3diag.c
+new file mode 100644
+index 00000000000..84a7c29d652
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/s3diag.c
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <arch/io.h>
++#include <console/console.h>
++#include <device/mmio.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <southbridge/intel/bd82x6x/pch.h>
++
++#include "s3diag.h"
++
++#define MCHBAR_OFF(reg) (CONFIG_FIXED_MCHBAR_MMIO_BASE + (reg))
++
++/*
++ * All memory-controller and PCH registers that participate in DDR3
++ * self-refresh retention during S3. Dumped so the values can be
++ * compared against a dump taken under stock Apple EFI on the same
++ * board to find what the reverse-engineered native raminit misses.
++ */
++static void log_mc_s3_state(const char *phase)
++{
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG-MC %s: INIT_STATE_G=%08x SAPMCTL=%08x "
++	       "SAPMTIMERS=%08x M_COMP=%08x SSKPD=%08x/%08x "
++	       "BIOS_RESET_CPL=%02x DLL_CONFIG=%08x\n",
++	       phase,
++	       read32p(MCHBAR_OFF(0x5030)),	/* MC_INIT_STATE_G */
++	       read32p(MCHBAR_OFF(0x5f00)),	/* SAPMCTL */
++	       read32p(MCHBAR_OFF(0x5f10)),	/* SAPMTIMERS */
++	       read32p(MCHBAR_OFF(0x5f08)),	/* M_COMP */
++	       read32p(MCHBAR_OFF(0x5d10)),	/* SSKPD */
++	       read32p(MCHBAR_OFF(0x5d14)),	/* SSKPD_HI */
++	       read8p(MCHBAR_OFF(0x5da8)),	/* BIOS_RESET_CPL */
++	       read32p(MCHBAR_OFF(0x5064)));	/* PM_DLL_CONFIG */
++
++	for (int ch = 0; ch < 2; ch++)
++		printk(BIOS_NOTICE,
++		       "iMac12,2 S3DIAG-MC %s: ch%d PDWN_CONFIG=%08x "
++		       "CMD_PWR=%08x RFP=%08x SRFTP=%08x "
++		       "INIT_STATE=%08x RAP=%08x\n",
++		       phase, ch,
++		       read32p(MCHBAR_OFF(0x40b0 + ch * 0x400)),  /* PM_PDWN_CONFIG_ch */
++		       read32p(MCHBAR_OFF(0x4384 + ch * 0x400)),  /* PM_CMD_PWR_ch */
++		       read32p(MCHBAR_OFF(0x4294 + ch * 0x400)),  /* TC_RFP_ch */
++		       read32p(MCHBAR_OFF(0x42a4 + ch * 0x400)),  /* TC_SRFTP_ch */
++		       read32p(MCHBAR_OFF(0x42a0 + ch * 0x400)),  /* MC_INIT_STATE_ch */
++		       read32p(MCHBAR_OFF(0x4004 + ch * 0x400))); /* TC_RAP_ch */
++}
++
++static void log_pch_pm_state(const char *phase)
++{
++	const u16 gpiobase = pci_s_read_config16(PCH_LPC_DEV, 0x48) & 0xfffc;
++
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG-PCHPM %s: PM_CFG=%08x PMSYNC=%08x "
++	       "GPIOBASE=%04x USE=%08x/%08x/%08x IO=%08x/%08x/%08x "
++	       "LVL=%08x/%08x/%08x\n",
++	       phase, RCBA32(PM_CFG), RCBA32(PMSYNC_CFG), gpiobase,
++	       gpiobase ? inl(gpiobase + 0x00) : 0,	/* GPIO_USE_SEL */
++	       gpiobase ? inl(gpiobase + 0x30) : 0,	/* GPIO_USE_SEL2 */
++	       gpiobase ? inl(gpiobase + 0x40) : 0,	/* GPIO_USE_SEL3 */
++	       gpiobase ? inl(gpiobase + 0x04) : 0,	/* GP_IO_SEL */
++	       gpiobase ? inl(gpiobase + 0x34) : 0,	/* GP_IO_SEL2 */
++	       gpiobase ? inl(gpiobase + 0x44) : 0,	/* GP_IO_SEL3 */
++	       gpiobase ? inl(gpiobase + 0x0c) : 0,	/* GP_LVL */
++	       gpiobase ? inl(gpiobase + 0x38) : 0,	/* GP_LVL2 */
++	       gpiobase ? inl(gpiobase + 0x48) : 0);	/* GP_LVL3 */
++}
++
++/*
++ * S3 DRAM canary. The sleep SMI in
++ * southbridge_gate_memory_reset() hashes 4 MiB of ordinary DRAM at
++ * S3_CANARY_BASE into CMOS 0x76..0x79 and arms 0x7a = 0xa5. On the
++ * S3 resume path (post-raminit) this re-hashes the same span and
++ * writes the verdict back to 0x7a:
++ *   0x50 = hash match, DRAM retained across S3
++ *   0x51 = hash mismatch, DRAM contents changed
++ *   0x52 = no baseline stored (sleep SMI never armed it)
++ * The verdict survives power-cycle, so the kernel never has to
++ * resume for the answer.
++ */
++#define S3_CANARY_BASE	((uintptr_t)0x40000000)
++#define S3_CANARY_LEN	(4 * 1024 * 1024)
++#define CMOS_CANARY_HASH 0x76
++#define CMOS_CANARY_ARM  0x7a
++
++void mainboard_s3_canary_verify(bool s3resume)
++{
++	if (!s3resume)
++		return;
++
++	outb(CMOS_CANARY_ARM, 0x70);
++	if (inb(0x71) != 0xa5) {
++		outb(CMOS_CANARY_ARM, 0x70);
++		outb(0x52, 0x71);
++		printk(BIOS_NOTICE,
++		       "iMac12,2 S3CANARY: no baseline stored\n");
++		return;
++	}
++
++	u32 stored = 0;
++	for (int i = 0; i < 4; i++) {
++		outb(CMOS_CANARY_HASH + i, 0x70);
++		stored |= (u32)inb(0x71) << (i * 8);
++	}
++
++	u32 h = 2166136261u;
++	for (size_t i = 0; i < S3_CANARY_LEN; i++) {
++		h ^= read8p(S3_CANARY_BASE + i);
++		h *= 16777619u;
++	}
++
++	const u8 verdict = h == stored ? 0x50 : 0x51;
++	outb(CMOS_CANARY_ARM, 0x70);
++	outb(verdict, 0x71);
++
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3CANARY: stored=%08lx now=%08lx verdict=%02x\n",
++	       (unsigned long)stored, (unsigned long)h, verdict);
++}
++
++void mainboard_log_s3_state(const char *phase)
++{
++	log_pch_pm_state(phase);
++	/* MCHBAR is only valid once the BAR was enabled in romstage. */
++	if (pci_s_read_config32(PCI_DEV(0, 0, 0), 0x48) & 1)
++		log_mc_s3_state(phase);
++}
++
++void mainboard_log_pch_visibility(const char *phase)
++{
++	const pci_devfn_t sata = PCI_DEV(0, 0x1f, 2);
++	const pci_devfn_t smbus = PCI_DEV(0, 0x1f, 3);
++
++	printk(BIOS_NOTICE,
++	       "iMac12,2 S3DIAG-PCH %s: D31F0=%08x D31F2=%08x D31F3=%08x "
++	       "RCBA_BAR=%08x FD=%08x FD2=%08x\n",
++	       phase, pci_s_read_config32(PCH_LPC_DEV, 0),
++	       pci_s_read_config32(sata, 0), pci_s_read_config32(smbus, 0),
++	       pci_s_read_config32(PCH_LPC_DEV, RCBA), RCBA32(FD), RCBA32(FD2));
++}
+diff --git a/src/mainboard/apple/imac12_2/s3diag.h b/src/mainboard/apple/imac12_2/s3diag.h
+new file mode 100644
+index 00000000000..b0e295d5df0
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/s3diag.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef MAINBOARD_APPLE_IMAC12_2_S3DIAG_H
++#define MAINBOARD_APPLE_IMAC12_2_S3DIAG_H
++
++#include <types.h>
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++
++void mainboard_log_pch_visibility(const char *phase);
++void mainboard_log_s3_state(const char *phase);
++void mainboard_s3_canary_verify(bool s3resume);
++
++#else /* compiled to nothing in production builds */
++
++static inline void mainboard_log_pch_visibility(const char *phase) { (void)phase; }
++static inline void mainboard_log_s3_state(const char *phase) { (void)phase; }
++static inline void mainboard_s3_canary_verify(bool s3resume) { (void)s3resume; }
++
++#endif
++
++#endif
+diff --git a/src/mainboard/apple/imac12_2/smihandler.c b/src/mainboard/apple/imac12_2/smihandler.c
+new file mode 100644
+index 00000000000..c53a02fee14
+--- /dev/null
++++ b/src/mainboard/apple/imac12_2/smihandler.c
+@@ -0,0 +1,108 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <acpi/acpi.h>
++#include <arch/io.h>
++#include <console/console.h>
++#include <cpu/x86/smm.h>
++#include <device/pci_def.h>
++#include <device/pci_ops.h>
++#include <types.h>
++
++/*
++ * Replicates the Apple firmware's ACPI _PTS sleep-state writes for
++ * S3/S4/S5 (non-Darwin path of 820-2828 DSDT):
++ *
++ *   EC.ECSS = slp_typ        EC mailbox: notify SMC of sleep state
++ *   GP22 = 1                 ODD_PWR_EN_L
++ *   GP12 = 0                 LAN_PHY_PWR_CTRL
++ *   GP45 = 1                 PCH_PEG_CLKREQ_L (PCIECLKRQ6)
++ *
++ * Without the ECSS mailbox the SMC never sees the S5 entry and the
++ * MXM slot keeps its supply: the GPU's strap/ROM latch then never
++ * re-runs across soft power cycles and a bad strap state persists
++ * forever.
++ *
++ * GPIO register writes can be dropped while GPIO_LOCKDOWN_EN
++ * (D31:F0 register 0x4c bit 0) is set; clear it first and
++ * write-verify with retries as southbridge_gate_memory_reset() does.
++ */
++
++#define EC_SC		0x66
++#define EC_DATA		0x62
++#define EC_SC_IBF	(1 << 1)
++#define WR_EC		0x81
++
++#define D31F0_GPIO_CNT	0x4c
++#define GPIO_LOCKDOWN_EN	0x01
++#define D31F0_GPIOBASE	0x48
++
++#define GP_LVL		0x0c
++#define GP_USE_SEL2	0x30
++#define GP_IO_SEL2	0x34
++#define GP_LVL2		0x38
++
++static void ec_wait_ibf(void)
++{
++	for (int i = 0; i < 200000; i++) {
++		if (!(inb(EC_SC) & EC_SC_IBF))
++			return;
++		inb(0xeb);
++	}
++}
++
++static void ec_write_ram(u8 addr, u8 data)
++{
++	ec_wait_ibf();
++	outb(WR_EC, EC_SC);
++	ec_wait_ibf();
++	outb(addr, EC_DATA);
++	ec_wait_ibf();
++	outb(data, EC_DATA);
++	ec_wait_ibf();
++}
++
++void mainboard_smi_sleep(u8 slp_typ)
++{
++	if (slp_typ < ACPI_S3 || !CONFIG(IMAC_SMI_SLEEP_PTS))
++		return;
++
++	u16 gpiob = pci_read_config16(PCI_DEV(0, 0x1f, 0), D31F0_GPIOBASE) & 0xfffe;
++	if (!gpiob)
++		return;
++
++	/* Drop GPIO lockdown before driving pins. */
++	pci_and_config8(PCI_DEV(0, 0x1f, 0), D31F0_GPIO_CNT, ~GPIO_LOCKDOWN_EN);
++
++	/* EC.ECSS = sleep state */
++	ec_write_ram(0x10, slp_typ);
++
++	/*
++	 * GP22 high / GP12 low: pins are already GPIO outputs from
++	 * gpio.c, only GP_LVL needs updating. Re-issue until the
++	 * readback matches — writes can be dropped in SMM.
++	 */
++	for (int t = 0; t < 8; t++) {
++		u32 lvl = inl(gpiob + GP_LVL);
++		lvl |= (1u << 22);
++		lvl &= ~(1u << 12);
++		outl(lvl, gpiob + GP_LVL);
++		lvl = inl(gpiob + GP_LVL);
++		if (((lvl >> 22) & 1) && !((lvl >> 12) & 1))
++			break;
++	}
++
++	/*
++	 * GP45 (PCH_PEG_CLKREQ_L): force the clock-request line high so
++	 * the PEG reference clock stays off while suspended. The pin is
++	 * native (CLKREQ) during S0 — switch it to a GPIO output here.
++	 */
++	for (int t = 0; t < 8; t++) {
++		outl(inl(gpiob + GP_USE_SEL2) | (1u << 13), gpiob + GP_USE_SEL2);
++		outl(inl(gpiob + GP_IO_SEL2) & ~(1u << 13), gpiob + GP_IO_SEL2);
++		outl(inl(gpiob + GP_LVL2) | (1u << 13), gpiob + GP_LVL2);
++		if (((inl(gpiob + GP_USE_SEL2) >> 13) & 1) &&
++		    !((inl(gpiob + GP_IO_SEL2) >> 13) & 1) &&
++		    ((inl(gpiob + GP_LVL2) >> 13) & 1))
++			break;
++	}
++}
+diff --git a/src/northbridge/intel/sandybridge/Kconfig b/src/northbridge/intel/sandybridge/Kconfig
+index 9972a43da0b..7af2b65d6a3 100644
+--- a/src/northbridge/intel/sandybridge/Kconfig
++++ b/src/northbridge/intel/sandybridge/Kconfig
+@@ -165,6 +165,24 @@ config MRC_FILE
+ 
+ endif # !USE_NATIVE_RAMINIT
+ 
++config SANDYBRIDGE_PEG10_MAX_GEN2
++	bool "Limit the PEG10 root port to Gen2 (5 GT/s)"
++	default n
++	help
++	  Lower the Max Link Speed capability of the PEG10 root port to
++	  5 GT/s before link training, so the link never runs at 8 GT/s,
++	  not even when an OS driver asks for the port's maximum speed.
++
++config SANDYBRIDGE_IVB_PEG_REFCODE_EXPERIMENT
++	bool "EXPERIMENTAL: Ivy Bridge reference-code PEG/SA programming"
++	default n
++	help
++	  Program the Ivy Bridge PEG analog front-end recipe, Gen3
++	  equalization presets, N_FTS values and System Agent power
++	  management bits the way Intel's reference code does. Untested
++	  beyond one board, where it made no observable difference.
++	  Leave disabled unless debugging PEG link problems.
++
+ config INTEL_GMA_BCLV_OFFSET
+ 	default 0x48254
+ 
+diff --git a/src/northbridge/intel/sandybridge/early_init.c b/src/northbridge/intel/sandybridge/early_init.c
+index 1d8a1e8b1a3..3052fb66a9b 100644
+--- a/src/northbridge/intel/sandybridge/early_init.c
++++ b/src/northbridge/intel/sandybridge/early_init.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
+ #include <console/console.h>
++#include <arch/cpu.h>
+ #include <device/mmio.h>
+ #include <device/device.h>
+ #include <device/pci_ops.h>
+@@ -118,6 +119,249 @@ static void sandybridge_setup_graphics(void)
+ 	mchbar_setbits32(INTRDIRCTL, 1 << 4 | 1 << 5);
+ }
+ 
++/*
++ * Ivy Bridge PEG analog front-end recipe, ported from Intel's reference
++ * (AMI 018s SystemAgent PciExpressInit.c, PegDmiRecipe with DmiBar=0,
++ * SwingControl=2 "Full"), parameterized for Ivy stepping E1 (CPUID
++ * stepping 9, e.g. i5-3450). Sandy-era firmware never programs these
++ * registers; on Ivy silicon the PEG receiver then runs untuned:
++ * CTLE/DFE/AGC/Vref all at power-on defaults. On marginal links --
++ * long board traces to an MXM slot -- an untuned receiver accumulates
++ * correctable errors and drops the link under power transients.
++ *
++ * All accesses are to the PEG root port PCI config space: per-bundle
++ * registers stride 0x20 at 0x700/0x900-0x914, per-lane registers
++ * stride 0x10 at 0xA00/0xA04.
++ */
++
++/* cpuid.1 stepping mask for Ivy (E1 = 9) */
++static unsigned int ivy_cpu_stepping(void)
++{
++	return cpu_get_cpuid() & 0xf;
++}
++
++#define IVB_STEP_C0	4
++#define IVB_STEP_K0	5
++#define IVB_STEP_D0	6
++#define IVB_STEP_E0	8
++#define IVB_STEP_E1	9
++
++static void peg_rmw(pci_devfn_t dev, u32 reg, u32 and, u32 or)
++{
++	pci_update_config32(dev, reg, and, or);
++}
++
++static void ivy_peg_afe_recipe(pci_devfn_t dev, int lanes, unsigned int stepping)
++{
++	const int bundles = lanes / 2;
++	int i, lane;
++	u32 d;
++
++	/* E1 PWRFSM fix: BNDxSPARE[31] = 1 (stepping >= E1) */
++	if (stepping >= IVB_STEP_E1)
++		for (i = 0; i < bundles; i++)
++			peg_rmw(dev, 0x914 + i * 0x20, ~(1u << 31), 1u << 31);
++
++	/* UneqMM: G2DFEC1CTL[27:26]=0, CDRPDDATMODE[11]=1, all lanes */
++	for (lane = 0; lane < lanes; lane++) {
++		peg_rmw(dev, 0xA00 + lane * 0x10, ~(3u << 26), 0);
++		peg_rmw(dev, 0xA04 + lane * 0x10, ~0u, 1u << 11);
++	}
++
++	/* UneqMM Gen3 (>= C0, PEG10): 0x700+bundle [12:10] = 4 */
++	if (stepping >= IVB_STEP_C0)
++		for (i = 0; i < bundles; i++)
++			pci_update_config32(PCI_DEV(0, 1, 0), 0x700 + i * 0x20,
++					    ~(7u << 10), 4u << 10);
++
++	/* Disable 2nd order loop: IGACQ[24:22]=0, IGTRK[19:17]=0 */
++	for (i = 0; i < bundles; i++) {
++		peg_rmw(dev, 0x904 + i * 0x20, ~(7u << 22), 0);
++		peg_rmw(dev, 0x90C + i * 0x20, ~(7u << 17), 0);
++	}
++
++	/* fixrtermoffset = 5 (PEG default) */
++	for (i = 0; i < bundles; i++)
++		peg_rmw(dev, 0x90C + i * 0x20, ~(0xFu << 21), 5u << 21);
++
++	/* setcdrpg: PGACQ=0x18, PGTRK=0x09 */
++	for (i = 0; i < bundles; i++) {
++		peg_rmw(dev, 0x904 + i * 0x20, ~(0x3Fu << 16), 0x18u << 16);
++		peg_rmw(dev, 0x90C + i * 0x20, ~(0x3Fu << 5), 0x09u << 5);
++	}
++
++	/* setl0sfixes = 1 (>= C0) */
++	if (stepping >= IVB_STEP_C0)
++		for (i = 0; i < bundles; i++)
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 15), 1u << 15);
++
++	/* setdfemfc = 1 (PEG) */
++	for (lane = 0; lane < lanes; lane++)
++		peg_rmw(dev, 0xA04 + lane * 0x10, ~(3u << 17), 1u << 17);
++
++	/* setdfegainacq = 1 */
++	for (i = 0; i < bundles; i++)
++		peg_rmw(dev, 0x904 + i * 0x20, ~(3u << 29), 1u << 29);
++
++	/* setg2rxctlepeak = 0 */
++	for (i = 0; i < bundles; i++)
++		peg_rmw(dev, 0x910 + i * 0x20, ~(0xFu << 10), 0);
++
++	/* setg3rxctlepeak = 12 (>= C0, PEG10) */
++	if (stepping >= IVB_STEP_C0)
++		for (i = 0; i < bundles; i++)
++			pci_update_config32(PCI_DEV(0, 1, 0), 0x910 + i * 0x20,
++					    ~(0xFu << 6), 12u << 6);
++
++	/* setVrefAdap = 12, all lanes */
++	for (lane = 0; lane < lanes; lane++)
++		peg_rmw(dev, 0xA00 + lane * 0x10, ~(0x1Fu << 1), 12u << 1);
++
++	/* setctleoc = 1 (>= C0) */
++	if (stepping >= IVB_STEP_C0) {
++		d = 1;
++		for (lane = 0; lane < lanes; lane++)
++			peg_rmw(dev, 0xA04 + lane * 0x10, ~(1u << 12), d << 12);
++	}
++
++	/* setdfelsbsel = 0, setagcgainacq = 2, setsampleratspeedcal = 1,
++	   setoffcorgain = 1 (>= C0) */
++	if (stepping >= IVB_STEP_C0) {
++		for (i = 0; i < bundles; i++) {
++			peg_rmw(dev, 0x900 + i * 0x20, ~(3u << 26), 0);
++			peg_rmw(dev, 0x908 + i * 0x20, ~(3u << 27), 2u << 27);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 3), 1u << 3);
++			peg_rmw(dev, 0x904 + i * 0x20, ~(3u << 10), 1u << 10);
++		}
++	}
++
++	/* setagcacqlen = 2 (>= C0), setdfesumctl = 3 (>= C0), per lane */
++	if (stepping >= IVB_STEP_C0)
++		for (lane = 0; lane < lanes; lane++) {
++			peg_rmw(dev, 0xA00 + lane * 0x10, ~(3u << 17), 2u << 17);
++			peg_rmw(dev, 0xA00 + lane * 0x10, ~(3u << 24), 3u << 24);
++		}
++
++	/* setrxvcmdssel = 1 */
++	for (i = 0; i < bundles; i++)
++		peg_rmw(dev, 0x908 + i * 0x20, ~(3u << 30), 1u << 30);
++
++	/* setpegirefctl = 0x02, setpegtxvref = 0x03 (swing full, >= C0, PEG) */
++	if (stepping >= IVB_STEP_C0)
++		for (i = 0; i < bundles; i++) {
++			peg_rmw(dev, 0x904 + i * 0x20, ~0x1Fu, 0x02);
++			peg_rmw(dev, 0x904 + i * 0x20, ~(0x1Fu << 5), 0x03u << 5);
++		}
++
++	/* fixtxrtermoffset = -3 (>= C0, PEG): value ((3<<1)|1) << 25 */
++	if (stepping >= IVB_STEP_C0)
++		for (i = 0; i < bundles; i++)
++			peg_rmw(dev, 0x90C + i * 0x20, ~(0x1Fu << 25),
++				((0x03u << 1) | 0x01) << 25);
++
++	/* K0 fixes (>= K0 = 5): bits 21,24(=1 of 3),19,23,22 in 0x700+bundle */
++	if (stepping >= IVB_STEP_K0)
++		for (i = 0; i < bundles; i++) {
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 21), 1u << 21);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(3u << 24), 1u << 24);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 19), 1u << 19);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 23), 1u << 23);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(1u << 22), 1u << 22);
++		}
++
++	/* setctleocgen2 = 1 (>= D0) */
++	if (stepping >= IVB_STEP_D0)
++		for (i = 0; i < bundles; i++)
++			peg_rmw(dev, 0x914 + i * 0x20, ~(1u << 9), 1u << 9);
++
++	/* Rx_L0s freeze ECO 3621419: bit27 = 1 (>= E0) */
++	if (stepping >= IVB_STEP_E0)
++		for (i = 0; i < bundles; i++)
++			peg_rmw(dev, 0x914 + i * 0x20, ~(1u << 27), 1u << 27);
++
++	/* setctleocgen3 = 1, setD0dfemfcgen3 = 1, setD0dfemfcctlegaingen3 = 0
++	   (>= D0, PEG10 only) */
++	if (stepping >= IVB_STEP_D0) {
++		for (i = 0; i < bundles; i++) {
++			peg_rmw(dev, 0x914 + i * 0x20, ~(1u << 10), 1u << 10);
++			peg_rmw(dev, 0x700 + i * 0x20, ~(3u << 27), 1u << 27);
++			pci_update_config32(PCI_DEV(0, 1, 0), 0x700 + i * 0x20,
++					    ~(7u << 29), 0);
++		}
++	}
++
++	/* useerrd = 1 (>= D0, PEG) per lane */
++	if (stepping >= IVB_STEP_D0)
++		for (lane = 0; lane < lanes; lane++)
++			peg_rmw(dev, 0xA00 + lane * 0x10, ~(1u << 21), 1u << 21);
++
++	/* disableL1exitfix = 0 on PEG1 fns 0-2 (>= D0);
++	   disable debug align message 0x258[29] = 1 on fns 0-2 */
++	if (stepping >= IVB_STEP_D0)
++		for (i = 0; i <= 2; i++)
++			pci_update_config32(PCI_DEV(0, 1, i), 0xC38, ~(1u << 27), 0);
++	for (i = 0; i <= 2; i++)
++		pci_update_config32(PCI_DEV(0, 1, i), 0x258, ~(1u << 29), 1u << 29);
++
++	/* dfeidacpd: gen1 = 5, gen2 = 0xd, gen3 = 5 (>= D0) */
++	if (stepping >= IVB_STEP_D0)
++		for (i = 0; i < bundles; i++) {
++			peg_rmw(dev, 0x904 + i * 0x20, ~(0xFu << 25), 0x5u << 25);
++			peg_rmw(dev, 0x914 + i * 0x20, ~(0xFu << 13), 0xDu << 13);
++			peg_rmw(dev, 0x914 + i * 0x20, ~(0xFu << 18), 0x5u << 18);
++		}
++
++	/* fn1 latency/timing: 0x308[22:16]=0x12, [7:0]=0x6c; 0x314[22:16]=0x13 */
++	pci_update_config32(PCI_DEV(0, 1, 1), 0x308, ~((0x7Fu << 16) | 0xFF),
++			    (0x12u << 16) | 0x6C);
++	pci_update_config32(PCI_DEV(0, 1, 1), 0x314, ~(0x7Fu << 16), 0x13u << 16);
++}
++
++/*
++ * Ivy Bridge PEG Gen3 equalization setup, ported from Intel's reference
++ * (AMI 018s SystemAgent PciExpressInit.c, PegGen3Equalization). The link
++ * trains to 8 GT/s with whatever equalization the hardware defaults to
++ * unless firmware programs the per-lane presets first; the reference
++ * values below are Intel's board-independent defaults (root port preset
++ * 8, endpoint preset 7, endpoint hint 2). Marginal links -- long board
++ * traces, MXM cards -- depend on these to equalize correctly; without
++ * them the trained link accumulates correctable errors and can drop
++ * under power transients.
++ *
++ * Register layout per lane pair at 0xDA0 + 4*i (i = 0..7 for x16):
++ *   bits [3:0]   root port preset, lane 2i
++ *   bits [11:8]  endpoint preset, lane 2i
++ *   bits [14:12] endpoint hint, lane 2i
++ *   bits [19:16] root port preset, lane 2i+1
++ *   bits [27:24] endpoint preset, lane 2i+1
++ *   bits [30:28] endpoint hint, lane 2i+1
++ * Bits outside these fields are preserved (mask 0x80f080f0), as in the
++ * reference code.
++ *
++ * 0xDD8 bit 14 bypasses equalization phase 3, as the reference does for
++ * all Ivy steppings (bit 15, phase 2 bypass, is IVB A0-only and not set
++ * here).
++ */
++#define PEG_EQ_LANE_PAIR(i)	(0xda0 + 4 * (i))
++#define PEG_EQ_CFG		0xdd8
++#define PEG_EQ_RP_PRESET	8
++#define PEG_EQ_EP_PRESET	7
++#define PEG_EQ_EP_HINT		2
++#define PEG_EQ_PRESET_MASK	0x80f080f0
++
++static void ivy_peg_gen3_equalization_setup(pci_devfn_t dev, int lanes)
++{
++	const u32 rp = PEG_EQ_RP_PRESET, ep = PEG_EQ_EP_PRESET, hint = PEG_EQ_EP_HINT;
++	const u32 pairval = rp | (ep << 8) | (hint << 12)
++			  | (rp << 16) | (ep << 24) | (hint << 28);
++	int i;
++
++	for (i = 0; i < lanes / 2; i++)
++		pci_update_config32(dev, PEG_EQ_LANE_PAIR(i), PEG_EQ_PRESET_MASK, pairval);
++
++	pci_or_config32(dev, PEG_EQ_CFG, 1 << 14);
++}
++
+ static void start_peg_link_training(void)
+ {
+ 	u32 deven;
+@@ -132,6 +376,75 @@ static void start_peg_link_training(void)
+ 
+ 	deven = pci_read_config32(HOST_BRIDGE, DEVEN);
+ 
++	/*
++	 * EXPERIMENTAL, off by default: Ivy Bridge reference-code PEG programming
++	 * (AFE recipe, Gen3 presets, N_FTS). Bench-tested on iMac12,2 with a
++	 * Venus XT card: it applies cleanly but made no difference to that
++	 * board's display-time hang, so it stays opt-in.
++	 */
++	if (CONFIG(SANDYBRIDGE_IVB_PEG_REFCODE_EXPERIMENT)) {
++		/*
++		 * The analog front-end recipe and the Gen3 preset/equalization
++		 * programming must precede training. The recipe tunes the Ivy
++		 * PEG receiver; without it the link runs at power-on defaults.
++		 */
++		if (deven & DEVEN_PEG10) {
++			unsigned int stepping = ivy_cpu_stepping();
++			ivy_peg_afe_recipe(PCI_DEV(0, 1, 0), 16, stepping);
++			printk(BIOS_INFO, "Ivy PEG AFE recipe applied, cpu stepping %u\n",
++			       stepping);
++		}
++		/* Gen3 preset/equalization programming must precede training. */
++		if (deven & DEVEN_PEG10)
++			ivy_peg_gen3_equalization_setup(PCI_DEV(0, 1, 0), 16);
++		if (deven & DEVEN_PEG11)
++			ivy_peg_gen3_equalization_setup(PCI_DEV(0, 1, 1), 8);
++		if (deven & DEVEN_PEG12)
++			ivy_peg_gen3_equalization_setup(PCI_DEV(0, 1, 2), 8);
++		if (deven & DEVEN_PEG60)
++			ivy_peg_gen3_equalization_setup(PCI_DEV(0, 6, 0), 16);
++
++		/*
++		 * Additional programming steps from the reference
++		 * (PciExpressInit.c, AdditionalPegProgramSteps), applied before the
++		 * initial training so no retrain is needed:
++		 *  - 0x1FC bit 21 (all bridge steppings)
++		 *  - N_FTS values on Ivy: 0x22C[15:0] = 0x403C, 0x228[7:0] = 0x1C
++		 */
++		if (deven & DEVEN_PEG10) {
++			pci_or_config32(PCI_DEV(0, 1, 0), 0x1fc, 1 << 21);
++			pci_update_config32(PCI_DEV(0, 1, 0), 0x22c, 0xffff0000, 0x0000403c);
++			pci_update_config32(PCI_DEV(0, 1, 0), 0x228, 0xffffff00, 0x0000001c);
++		}
++		if (deven & DEVEN_PEG11) {
++			pci_or_config32(PCI_DEV(0, 1, 1), 0x1fc, 1 << 21);
++			pci_update_config32(PCI_DEV(0, 1, 1), 0x22c, 0xffff0000, 0x0000403c);
++			pci_update_config32(PCI_DEV(0, 1, 1), 0x228, 0xffffff00, 0x0000001c);
++		}
++		if (deven & DEVEN_PEG12) {
++			pci_or_config32(PCI_DEV(0, 1, 2), 0x1fc, 1 << 21);
++			pci_update_config32(PCI_DEV(0, 1, 2), 0x22c, 0xffff0000, 0x0000403c);
++			pci_update_config32(PCI_DEV(0, 1, 2), 0x228, 0xffffff00, 0x0000001c);
++		}
++	}
++
++	/*
++	 * Optionally limit PEG10 to Gen2. LCAP[3:0] (Max Link Speed) is a
++	 * write-once field on this root port, written together with
++	 * LCAP[9:4] (Max Link Width). With the capability itself lowered,
++	 * an OS driver that raises the link to the root port's maximum
++	 * (radeon does this at load) stays at 5 GT/s.
++	 */
++	if (CONFIG(SANDYBRIDGE_PEG10_MAX_GEN2) && (deven & DEVEN_PEG10)) {
++		const pci_devfn_t peg = PCI_DEV(0, 1, 0);
++		const u32 lcap = pci_read_config32(peg, 0xac);
++
++		pci_write_config32(peg, 0xac, (lcap & ~0xf) | 2);
++		pci_update_config16(peg, 0xd0, ~0xf, 2);
++		printk(BIOS_INFO, "PEG10: max link speed limited to Gen2 (LCAP %08x->%08x LCTL2 %04x)\n",
++		       lcap, pci_read_config32(peg, 0xac), pci_read_config16(peg, 0xd0));
++	}
++
+ 	/*
+ 	 * For each PEG device, set bit 5 to use three retries for OC (Offset Calibration).
+ 	 * We also clear DEFER_OC (bit 16) in order to start PEG training.
+@@ -149,6 +462,31 @@ static void start_peg_link_training(void)
+ 		pci_update_config32(PCI_DEV(0, 6, 0), AFE_PWRON, ~(1 << 16), 1 << 5);
+ }
+ 
++/*
++ * System Agent power-management initialization from Intel's reference
++ * (AMI 018s SystemAgent SaInitPeim.c), which coreboot never implemented:
++ *
++ *  - MCHBAR 0x5f10[7:0] = 0x20 (SNB) / 0x30 (IVB)
++ *  - MCHBAR 0x5D14 bit 25 = 0 on Ivy: C-State Pre-Wake enable. Pre-wake
++ *    brings the System Agent (which contains the PEG/DMI link logic)
++ *    out of its power-gated state slightly ahead of the cores when the
++ *    package exits deep C-states. With pre-wake disabled the SA wakes
++ *    lazily, so every deep-C exit is a power/clock restoration transient
++ *    on the high-speed links. Stock firmware enables pre-wake
++ *    (SSKPD_HI = 0x80000000, i.e. bit 31 set and bit 25 clear).
++ *  - MCHBAR 0x5F00[10:9] = 11b
++ */
++static void sa_pm_init(void)
++{
++	const u16 base_rev = pci_read_config16(HOST_BRIDGE, PCI_DEVICE_ID) & BASE_REV_MASK;
++	const int is_ivb = base_rev == BASE_REV_IVB;
++
++	mchbar_clrsetbits32(0x5f10, 0xff, is_ivb ? 0x30 : 0x20);
++	if (is_ivb)
++		mchbar_clrbits32(0x5d14, 1 << 25);
++	mchbar_setbits32(0x5f00, (1 << 9) | (1 << 10));
++}
++
+ void systemagent_early_init(void)
+ {
+ 	const size_t is_mobile = get_platform_type() == PLATFORM_MOBILE;
+@@ -184,6 +522,9 @@ void systemagent_early_init(void)
+ 
+ 	sandybridge_setup_graphics();
+ 
++	if (CONFIG(SANDYBRIDGE_IVB_PEG_REFCODE_EXPERIMENT))
++		sa_pm_init();
++
+ 	/*
+ 	 * Write magic values to start PEG link training. This should be done in PCI device
+ 	 * enumeration, but the PCIe specification requires to wait at least 100msec after
+diff --git a/src/northbridge/intel/sandybridge/raminit.c b/src/northbridge/intel/sandybridge/raminit.c
+index b024c399560..61655b18ca3 100644
+--- a/src/northbridge/intel/sandybridge/raminit.c
++++ b/src/northbridge/intel/sandybridge/raminit.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <mainboard/apple/imac12_2/imac_diag.h>
+ #include <console/console.h>
+ #include <cf9_reset.h>
+ #include <string.h>
+@@ -509,16 +510,26 @@ static void init_dram_ddr3(bool s3resume, const u32 cpuid)
+ 	/* Zone config */
+ 	dram_zones(&ctrl, 0);
+ 
++	if (CONFIG(BOARD_APPLE_IMAC12_2) && s3resume) {
++		printk(BIOS_NOTICE, "iMac12,2 S3: bypassing ME DRAM init done\n");
++		goto skip_me_did;
++	}
++
+ 	intel_early_me_init_done(ME_INIT_STATUS_SUCCESS);
+ 	intel_early_me_status();
++skip_me_did:
+ 
+ 	report_memory_config();
+ 
+ 	timestamp_add_now(TS_INITRAM_END);
+ 
+ 	cbmem_was_inited = !cbmem_recovery(s3resume);
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x11);
+ 	if (!fast_boot)
+ 		save_timings(&ctrl);
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x12);
+ 	if (s3resume && !cbmem_was_inited) {
+ 		/* Failed S3 resume, reset to come up cleanly */
+ 		system_reset();
+diff --git a/src/northbridge/intel/sandybridge/romstage.c b/src/northbridge/intel/sandybridge/romstage.c
+index 94df81923a0..8f8987eab96 100644
+--- a/src/northbridge/intel/sandybridge/romstage.c
++++ b/src/northbridge/intel/sandybridge/romstage.c
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ 
++#include <mainboard/apple/imac12_2/imac_diag.h>
+ #include <console/console.h>
+ #include <cf9_reset.h>
+ #include <device/pci_ops.h>
+@@ -19,6 +20,16 @@ __weak void mainboard_early_init(bool s3resume)
+ {
+ }
+ 
++/* Board-specific diagnostics that must run before S3 state is consumed. */
++__weak void mainboard_pre_s3_resume_check(void)
++{
++}
++
++/* Board-specific diagnostics immediately after native RAM initialization. */
++__weak void mainboard_post_raminit_s3_check(bool s3resume)
++{
++}
++
+ __weak void mainboard_late_rcba_config(void)
+ {
+ }
+@@ -64,7 +75,10 @@ void mainboard_romstage_entry(void)
+ 	systemagent_early_init();
+ 	printk(BIOS_DEBUG, "Back from systemagent_early_init()\n");
+ 
++	mainboard_pre_s3_resume_check();
+ 	s3resume = southbridge_detect_s3_resume();
++	if (CONFIG(BOARD_APPLE_IMAC12_2) && s3resume)
++		imac_flag(IMAC_F_S3RESUME);
+ 
+ 	elog_boot_notify(s3resume);
+ 
+@@ -80,6 +94,11 @@ void mainboard_romstage_entry(void)
+ 	}
+ 
+ 	perform_raminit(s3resume);
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x13);
++	mainboard_post_raminit_s3_check(s3resume);
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x14);
+ 
+ 	post_code(0x3b);
+ 	/* Perform some initialization that must run before stage2 */
+@@ -89,12 +108,18 @@ void mainboard_romstage_entry(void)
+ 	southbridge_configure_default_intmap();
+ 	southbridge_rcba_config();
+ 	mainboard_late_rcba_config();
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x15);
+ 
+ 	post_code(0x3d);
+ 
+ 	northbridge_romstage_finalize();
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x16);
+ 
+ 	post_code(0x3f);
+ 
+ 	romstage_handoff_init(s3resume);
++	if (CONFIG(BOARD_APPLE_IMAC12_2))
++		imac_step(0x17);
+ }
+diff --git a/src/northbridge/intel/sandybridge/sandybridge.h b/src/northbridge/intel/sandybridge/sandybridge.h
+index 2b07c495a3f..bd403b9b823 100644
+--- a/src/northbridge/intel/sandybridge/sandybridge.h
++++ b/src/northbridge/intel/sandybridge/sandybridge.h
+@@ -65,6 +65,8 @@ void early_init_dmi(void);
+ 
+ /* mainboard_early_init: Optional callback, run after console init but before raminit. */
+ void mainboard_early_init(bool s3resume);
++void mainboard_pre_s3_resume_check(void);
++void mainboard_post_raminit_s3_check(bool s3resume);
+ void perform_raminit(bool s3resume);
+ void report_memory_config(void);
+ enum platform_type get_platform_type(void);
+diff --git a/src/southbridge/intel/bd82x6x/Kconfig b/src/southbridge/intel/bd82x6x/Kconfig
+index fe260b3828b..8d91cc64eca 100644
+--- a/src/southbridge/intel/bd82x6x/Kconfig
++++ b/src/southbridge/intel/bd82x6x/Kconfig
+@@ -52,6 +52,7 @@ config EHCI_BAR
+ 
+ config DRAM_RESET_GATE_GPIO
+ 	int
++	default 28 if BOARD_APPLE_IMAC12_2
+ 	default 60
+ 
+ config SERIRQ_CONTINUOUS_MODE
+diff --git a/src/southbridge/intel/bd82x6x/azalia.c b/src/southbridge/intel/bd82x6x/azalia.c
+index 4eeb3b5cf40..0bc975902ee 100644
+--- a/src/southbridge/intel/bd82x6x/azalia.c
++++ b/src/southbridge/intel/bd82x6x/azalia.c
+@@ -70,10 +70,15 @@ static void azalia_init(struct device *dev)
+ 	// Set VCi enable bit
+ 	pci_or_config32(dev, 0x120, 1 << 31);
+ 
+-	// Enable HDMI codec:
+-	pci_or_config32(dev, 0xc4, 1 << 1);
+-
+-	pci_or_config8(dev, 0x43, 1 << 6);
++	/*
++	 * Enable the internal HDMI codec only with the iGPU on. With a dGPU-only
++	 * setup (Apple iMac12,x) the vendor firmware leaves both bits clear, and
++	 * macOS's AppleHDA expects to see only the analog codec.
++	 */
++	if (is_devfn_enabled(PCI_DEVFN(2, 0))) {
++		pci_or_config32(dev, 0xc4, 1 << 1);
++		pci_or_config8(dev, 0x43, 1 << 6);
++	}
+ 
+ 	/* Additional programming steps */
+ 	pci_or_config32(dev, 0xc4, 1 << 13);
+diff --git a/src/southbridge/intel/bd82x6x/smihandler.c b/src/southbridge/intel/bd82x6x/smihandler.c
+index fa166a42443..24e9555eae2 100644
+--- a/src/southbridge/intel/bd82x6x/smihandler.c
++++ b/src/southbridge/intel/bd82x6x/smihandler.c
+@@ -25,10 +25,91 @@
+  * Intel reference designs all use GPIO 60 but it is
+  * not a requirement and boards could use a different pin.
+  */
++#define S3_CANARY_BASE ((uintptr_t)0x40000000)
++#define S3_CANARY_LEN  (4 * 1024 * 1024)
++
+ void southbridge_gate_memory_reset(void)
+ {
++	/* AMI's Sx SMI clears D31:F0 GPIO_CNT bit0 (GPIO_LOCKDOWN_EN)
++	 * before driving the DRAM-reset gate GPIO. Something locks
++	 * GPIO register writes in SMM on this board: reads work but
++	 * IO_SEL/LVL writes were dropped (post-write readback still
++	 * showed input/high). Clear the lock bit first, then drive.
++	 */
++#if CONFIG(IMAC_DIAGNOSTICS)
++	u8 gpio_cnt = pci_read_config8(PCI_DEV(0, 0x1f, 0), 0x4c);
++	outb(0x72, 0x70);
++	outb(gpio_cnt, 0x71);
++#endif
++	pci_and_config8(PCI_DEV(0, 0x1f, 0), 0x4c, ~0x01);
++
++	/* Drive the gate low, then write-verify-retry: the first GPIO
++	 * I/O writes issued in SMM can be dropped on this board while
++	 * reads always land (observed: GP_IO_SEL/GP_LVL unchanged after
++	 * gpio_output()). Re-issue until IO_SEL reads output-low —
++	 * empirically takes effect within a few retries.
++	 */
++	u16 gpiob = pci_read_config16(PCI_DEV(0, 0x1f, 0), 0x48) & 0xfffe;
++	int gate_ok = 0;
++	for (int t = 0; t < 8 && !gate_ok; t++) {
++		gpio_output(CONFIG_DRAM_RESET_GATE_GPIO, 0);
++		outl(inl(gpiob + 0x04) & ~(1u << 28), gpiob + 0x04);
++		outl(inl(gpiob + 0x0c) & ~(1u << 28), gpiob + 0x0c);
++		gate_ok = !((inl(gpiob + 0x04) >> 28) & 1) &&
++			  !((inl(gpiob + 0x0c) >> 28) & 1);
++	}
+ 
+-	gpio_output(CONFIG_DRAM_RESET_GATE_GPIO, 0);
++#if CONFIG(IMAC_DIAGNOSTICS)
++	/* CMOS gate status: bit2=USE_SEL28, bit1=IO_SEL28, bit0=LVL28.
++	 * Gate driven correctly reads 0b100 (GPIO mode, output, low).
++	 */
++	u32 use_sel = inl(gpiob + 0x00);
++	u32 io_sel  = inl(gpiob + 0x04);
++	u32 lvl     = inl(gpiob + 0x0c);
++	u8 g28 = ((use_sel >> 28) & 1) << 2 |
++		 ((io_sel >> 28) & 1) << 1 |
++		 ((lvl >> 28) & 1);
++	outb(0x74, 0x70);
++	outb(g28, 0x71);
++	outb(0x73, 0x70);
++	outb(0xa0 | (gate_ok ? 7 : 0), 0x71);
++#endif
++
++	/* CMOS 0x75 marker: proves the S3 sleep SMI fired and the
++	 * isolation gate ran (printk is stripped in SMM for this
++	 * config). Poll the pad: 0x42 = pad went low after drive,
++	 * 0x41 = still high after ~100k reads (write dropped or
++	 * external contention), 0x40 = low on first read.
++	 */
++#if CONFIG(IMAC_DIAGNOSTICS)
++	int went_low = 0;
++	u32 iters = 0;
++	for (iters = 0; iters < 100000; iters++) {
++		if (!gpio_get(CONFIG_DRAM_RESET_GATE_GPIO)) {
++			went_low = 1;
++			break;
++		}
++	}
++	outb(0x75, 0x70);
++	outb(0x40 | (went_low << 1) | (gpio_get(CONFIG_DRAM_RESET_GATE_GPIO) & 1), 0x71);
++#endif
++
++	/* Keep the S3 probe read-only: the OS may own the sampled pages.
++	 * Store only the digest in CMOS for mainboard_s3_canary_verify().
++	 */
++#if CONFIG(IMAC_DIAGNOSTICS)
++	u32 h = 2166136261u;
++	for (size_t i = 0; i < S3_CANARY_LEN; i++) {
++		h ^= read8p(S3_CANARY_BASE + i);
++		h *= 16777619u;
++	}
++	for (int i = 0; i < 4; i++) {
++		outb(0x76 + i, 0x70);
++		outb((h >> (i * 8)) & 0xff, 0x71);
++	}
++	outb(0x7a, 0x70);
++	outb(0xa5, 0x71);
++#endif
+ }
+ 
+ void southbridge_smi_monitor(void)
+diff --git a/src/southbridge/intel/common/smihandler.c b/src/southbridge/intel/common/smihandler.c
+index a0bfc3567a5..7bfb867725c 100644
+--- a/src/southbridge/intel/common/smihandler.c
++++ b/src/southbridge/intel/common/smihandler.c
+@@ -110,6 +110,64 @@ static int power_on_after_fail(void)
+ 	return (s5pwr == MAINBOARD_POWER_ON);
+ }
+ 
++/*
++ * iMac12,2 S3 entry probe. Upper CMOS bank (index 0x72 / data 0x73):
++ *   0xc0  0xa1 = SLP_EN about to be written, 0xee = CPU still running
++ *         ~3 s after SLP_EN (the PCH did not take the platform down)
++ *   0xc1  100 ms ticks survived after SLP_EN
++ *   0xc2.. PM1_STS(2) PM1_EN(2) PM1_CNT(4) SMI_STS(4) SMI_EN(4)
++ *          GPE0_STS(4) GEN_PMCON_1(2) GEN_PMCON_2(1) GEN_PMCON_3(2)
++ *          TCO1_STS(2) TCO2_STS(2)
++ * Written before SLP_EN (stage 0) and again if still alive (stage 1,
++ * at offset +0x1d).
++ */
++static void imac_x_wr(u8 idx, u8 val)
++{
++	outb(idx, 0x72);
++	outb(val, 0x73);
++}
++
++static void imac_x_wr_n(u8 idx, u32 val, int n)
++{
++	for (int i = 0; i < n; i++)
++		imac_x_wr(idx + i, (val >> (8 * i)) & 0xff);
++}
++
++static void imac_s3_dump(u8 b)
++{
++	const pci_devfn_t lpc = PCI_DEV(0, 0x1f, 0);
++
++	imac_x_wr_n(b + 0x00, read_pmbase16(PM1_STS), 2);
++	imac_x_wr_n(b + 0x02, read_pmbase16(PM1_EN), 2);
++	imac_x_wr_n(b + 0x04, read_pmbase32(PM1_CNT), 4);
++	imac_x_wr_n(b + 0x08, read_pmbase32(SMI_STS), 4);
++	imac_x_wr_n(b + 0x0c, read_pmbase32(SMI_EN), 4);
++	imac_x_wr_n(b + 0x10, read_pmbase32(GPE0_STS), 4);
++	imac_x_wr_n(b + 0x14, pci_read_config16(lpc, 0xa0), 2);
++	imac_x_wr_n(b + 0x16, pci_read_config8(lpc, 0xa2), 1);
++	imac_x_wr_n(b + 0x17, pci_read_config16(lpc, 0xa4), 2);
++	imac_x_wr_n(b + 0x19, read_pmbase16(TCO1_STS), 2);
++	imac_x_wr_n(b + 0x1b, read_pmbase16(TCO2_STS), 2);
++}
++
++static void imac_s3_entry_probe(int stage)
++{
++	if (stage == 0) {
++		imac_x_wr(0xc1, 0);
++		imac_s3_dump(0xc2);
++		imac_x_wr(0xc0, 0xa1);
++		return;
++	}
++	for (u8 tick = 1; tick <= 30; tick++) {
++		/* ~100 ms: port 0x80 reads take about 1 us each */
++		for (int i = 0; i < 100000; i++)
++			inb(0x80);
++		imac_x_wr(0xc1, tick);
++	}
++	imac_s3_dump(0xc2 + 0x1d);
++	imac_x_wr(0xc0, 0xee);
++}
++
+ static void southbridge_smi_sleep(void)
+ {
+ 	u32 reg32;
+@@ -176,8 +234,14 @@ static void southbridge_smi_sleep(void)
+ 	 * event again. We need to set BIT13 (SLP_EN) though to make the
+ 	 * sleep happen.
+ 	 */
++	if (CONFIG(BOARD_APPLE_IMAC12_2) && slp_typ == ACPI_S3)
++		imac_s3_entry_probe(0);
++
+ 	write_pmbase32(PM1_CNT, reg32 | SLP_EN);
+ 
++	if (CONFIG(BOARD_APPLE_IMAC12_2) && slp_typ == ACPI_S3)
++		imac_s3_entry_probe(1);
++
+ 	/* Make sure to stop executing code here for S3/S4/S5 */
+ 	if (slp_typ >= ACPI_S3)
+ 		halt();
+@@ -293,6 +357,8 @@ static void southbridge_smi_apmc(void)
+ 	u8 reg8;
+ 
+ 	reg8 = apm_get_apmc();
++	outb(0x6e, 0x70);
++	outb(reg8, 0x71);
+ 	switch (reg8) {
+ 	case APM_CNT_ACPI_DISABLE:
+ 		write_pmbase32(PM1_CNT, read_pmbase32(PM1_CNT) & ~SCI_EN);
+@@ -478,6 +544,24 @@ void southbridge_smi_handler(void)
+ 	 */
+ 	smi_sts = reset_smi_status();
+ 
++#if CONFIG(IMAC_DIAGNOSTICS)
++	outb(0x6d, 0x70);
++	outb(inb(0x71) + 1, 0x71);
++#endif
++
++#if CONFIG(IMAC_DIAGNOSTICS)
++	/* S3 diag: record the last-seen SMI_STS in CMOS 0x7b/0x7c. If the
++	 * OS resume dies inside an SMI storm (e.g. GPI re-triggering while
++	 * the kernel runs its post-wake epilogue with IRQs off), the bytes
++	 * survive power-cycle and name the storming source. Bit7 of 0x7c
++	 * marks "at least one SMI seen since boot".
++	 */
++	outb(0x7b, 0x70);
++	outb(smi_sts & 0xff, 0x71);
++	outb(0x7c, 0x70);
++	outb(((smi_sts >> 8) & 0x7f) | 0x80, 0x71);
++#endif
++
+ 	/* Call SMI sub handler for each of the status bits */
+ 	for (i = 0; i < 31; i++) {
+ 		if (smi_sts & (1 << i)) {
+diff --git a/tests/drivers/Makefile.mk b/tests/drivers/Makefile.mk
+index d77f43c57fe..899948b440d 100644
+--- a/tests/drivers/Makefile.mk
++++ b/tests/drivers/Makefile.mk
+@@ -1,6 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ tests-y += efivars-test
++tests-y += ehci-debug-test
++
++ehci-debug-test-srcs += tests/drivers/ehci-debug-test.c
+ 
+ efivars-test-srcs += tests/drivers/efivars.c
+ efivars-test-srcs += src/drivers/efi/efivars.c
+diff --git a/tests/drivers/ehci-debug-test.c b/tests/drivers/ehci-debug-test.c
+new file mode 100644
+index 00000000000..562dced0e61
+--- /dev/null
++++ b/tests/drivers/ehci-debug-test.c
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <drivers/usb/ehci_debug.h>
++#include <tests/test.h>
++
++/*
++ * ehci_dbg_release_claim() must clear the firmware claim bits (owner,
++ * enabled, in-use and a pending OUT flag) while preserving everything
++ * else in the debug port control register. The other debug port
++ * registers must not be touched.
++ */
++static void test_release_clears_claim_bits(void **state)
++{
++	struct ehci_dbg_port port = {
++		.control = DBGP_OWNER | DBGP_ENABLED | DBGP_INUSE | DBGP_OUT |
++			   DBGP_DONE | DBGP_GO | 0x7,
++		.pids = 0xa5a5a5a5,
++		.data03 = 0x11223344,
++		.data47 = 0x55667788,
++		.address = 0x99aaccee,
++	};
++	const u32 before = port.control;
++	const u32 old = ehci_dbg_release_claim(&port);
++
++	(void)state;
++
++	assert_int_equal(old, before);
++	assert_false(port.control & DBGP_OWNER);
++	assert_false(port.control & DBGP_ENABLED);
++	assert_false(port.control & DBGP_INUSE);
++	assert_false(port.control & DBGP_OUT);
++	assert_int_equal(port.control, before & ~(DBGP_CLAIM | DBGP_OUT));
++	assert_int_equal(port.pids, 0xa5a5a5a5);
++	assert_int_equal(port.data03, 0x11223344);
++	assert_int_equal(port.data47, 0x55667788);
++	assert_int_equal(port.address, 0x99aaccee);
++}
++
++/* Releasing an already-unclaimed port must not set any bits. */
++static void test_release_idempotent_when_unclaimed(void **state)
++{
++	struct ehci_dbg_port port = { .control = DBGP_DONE | 0x3 };
++	const u32 old = ehci_dbg_release_claim(&port);
++
++	(void)state;
++
++	assert_int_equal(old, DBGP_DONE | 0x3);
++	assert_int_equal(port.control, DBGP_DONE | 0x3);
++}
++
++int main(void)
++{
++	const struct CMUnitTest tests[] = {
++		cmocka_unit_test(test_release_clears_claim_bits),
++		cmocka_unit_test(test_release_idempotent_when_unclaimed),
++	};
++
++	return cb_run_group_tests(tests, NULL, NULL);
++}

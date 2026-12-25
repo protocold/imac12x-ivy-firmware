@@ -1,0 +1,122 @@
+{
+  "schema": 3,
+  "warning": "coreboot images are complete production full-chip images for the matching board model and do not require personalization. Apple EFI templates are sanitized and are not directly flashable; personalize them with tools/personalize_firmware.py and a full-chip source/backup image from the target machine.",
+  "images": [
+    {
+      "kind": "coreboot",
+      "board": "820-2828",
+      "variant": "coreboot-prodclean-me7",
+      "validation": "Validated on bench 820-2828 with Ivy i5-3450: externally flashed and verified, cold boot to DietPi in about 60 seconds, Linux S3 power-button resume in about 10 seconds, ME7 Normal/no error, and no diagnostic instrumentation in cbmem. This exact stripped production image was validated cardless/Linux-focused; earlier production-lineage validation also covered Venus XT carded boot. Windows untested; macOS not validated on this final 820-2828 image.",
+      "file": "firmware/coreboot-imac12_2-820-2828-prodclean-me7-2026-12-25.fullchip.bin",
+      "sha256": "e464c0a43804ff5dfa9389fa27aa46da1d1605594661cdbac23fa25fbe8f1907",
+      "flashable_as_is": true,
+      "identity_note": "Complete coreboot full-chip image. No Apple machine serial/NVRAM/boot-block identity is present; use only on the exact matching logic-board model. Uses a healthy board-appropriate Intel ME 7.0.1193.0 region.",
+      "diagnostics_compiled_in": false,
+      "embedded_coreboot_version": "26.09-14-g4c482a34881e-dirty (tree content equivalent to 7e9d5f0421b)",
+      "payload": "imac12-generic UEFIPayload with USB-settle fix; no card-specific content",
+      "payload_fd_sha256": "18f62b4f2cff4c6656df7820a8530698579e2d257bee3c885b69bb8175639eb9"
+    },
+    {
+      "kind": "coreboot",
+      "board": "820-3126",
+      "variant": "coreboot-prodclean-me7",
+      "validation": "Validated on real 820-3126 with installed Sandy i7-2600S: BIOS region internally flashed and verified, cold boot to DietPi in about 90 seconds, Linux S3 pass, and macOS 10.13.6/OpenCore S3 pass with the same boot-session UUID after DarkWake/FullWake. No Ivy CPU test on this board is recorded. Windows untested.",
+      "file": "firmware/coreboot-imac12_1-820-3126-prodclean-me7-2026-12-25.fullchip.bin",
+      "sha256": "ab316d74ad3008d2ab544fcc7197271cd36bebc33062cb0a2fad87be24c6df96",
+      "flashable_as_is": true,
+      "identity_note": "Complete coreboot full-chip image. No Apple machine serial/NVRAM/boot-block identity is present; use only on the exact matching logic-board model. Uses a healthy board-appropriate Intel ME 7.0.1193.0 region.",
+      "diagnostics_compiled_in": false,
+      "embedded_coreboot_version": "26.09-15-g7e9d5f0421b5",
+      "payload": "imac12-generic UEFIPayload with USB-settle fix; no card-specific content",
+      "payload_fd_sha256": "18f62b4f2cff4c6656df7820a8530698579e2d257bee3c885b69bb8175639eb9"
+    },
+    {
+      "kind": "apple",
+      "board": "820-2828",
+      "variant": "apple-f000-r27-asus4102-nvidia-goponly",
+      "validation": "Local Linux bench testing included ASUS 4102 memory training, 16 GB DDR3-1600 dual-rank at 1N, and an 8 GB memtester pass. Experimental hardware-dependent image; feedback welcome.",
+      "file": "firmware/apple-efi-imac12_2-r27-asus4102-nvidia-goponly.sanitized.bin",
+      "original_sha256": "17b1c3fdddaaf28c5f7a348f7fdff7e69296f3d668c3e522badf96e3538794ea",
+      "sanitized_sha256": "8c437523a4579e21b5e36fe206c467d5061ed0543a52b938e6a2cf86fc27f3c1",
+      "erased_ranges": [
+        {
+          "start": "0x6d8000",
+          "end": "0x700000",
+          "fill": "0xff"
+        },
+        {
+          "start": "0x7e0000",
+          "end": "0x800000",
+          "fill": "0xff"
+        }
+      ],
+      "gpu_intent": "NVIDIA MXM cards or other GPUs that survive stock sleep/wake; no once-per-wake platform reset."
+    },
+    {
+      "kind": "apple",
+      "board": "820-2828",
+      "variant": "apple-f000-r28-asus4102-amd-gcn-goponly",
+      "validation": "Local Linux bench testing included boot and corrected S3-resume testing with ASUS 4102 memory training. Experimental hardware-dependent image; feedback welcome.",
+      "file": "firmware/apple-efi-imac12_2-r28-asus4102-amd-gcn-goponly.sanitized.bin",
+      "original_sha256": "ca03e8f216fe7d55a2fc73a8509180a40ab8e2f7812baf02011c1a5339234c74",
+      "sanitized_sha256": "3bc1700e7b0885df54f88562c10710e1cce0e0180e57bbee60e0e0af0ea98b1e",
+      "erased_ranges": [
+        {
+          "start": "0x6d8000",
+          "end": "0x700000",
+          "fill": "0xff"
+        },
+        {
+          "start": "0x7e0000",
+          "end": "0x800000",
+          "fill": "0xff"
+        }
+      ],
+      "gpu_intent": "AMD GCN1-3 MXM cards needing the once-per-wake platform reset, stale-wake guard, and Thunderbolt-rail cycle."
+    },
+    {
+      "kind": "apple",
+      "board": "820-2828",
+      "variant": "apple-f000-r29a-apple2012-amd-gcn-goponly",
+      "validation": "Local bench checks included boot, 16 GB DDR3-1600 at 1N, S3, turbo retention, and checksum validity. Experimental hardware-dependent image; feedback welcome.",
+      "file": "firmware/apple-efi-imac12_2-r29a-apple2012-amd-gcn-goponly.sanitized.bin",
+      "original_sha256": "c322e5155db2166e7a99132014e98f1f9ebf1e9a0ee6ebc8674d400e475ad4c7",
+      "sanitized_sha256": "f7e5952b6c606687f566f3555f4b20a6a28bbef37e0d437d4ff2dec171da48da",
+      "erased_ranges": [
+        {
+          "start": "0x6d8000",
+          "end": "0x700000",
+          "fill": "0xff"
+        },
+        {
+          "start": "0x7e0000",
+          "end": "0x800000",
+          "fill": "0xff"
+        }
+      ],
+      "gpu_intent": "AMD GCN1-3 MXM cards needing the once-per-wake platform reset, stale-wake guard, and Thunderbolt-rail cycle."
+    },
+    {
+      "kind": "apple",
+      "board": "820-2828",
+      "variant": "apple-f000-r29n-apple2012-nvidia-goponly",
+      "validation": "Local bench checks included boot, 16 GB DDR3-1600 at 1N, S3, turbo retention, and checksum validity. Experimental hardware-dependent image; feedback welcome.",
+      "file": "firmware/apple-efi-imac12_2-r29n-apple2012-nvidia-goponly.sanitized.bin",
+      "original_sha256": "03f78574a26e5e62e2bdfab4e60abfbccabcfea59f6c2d495c057d9fca5a03ac",
+      "sanitized_sha256": "e44b6bb291970503c105ced22e98cfa599b2454ec876f8b46849e9fdb17494bc",
+      "erased_ranges": [
+        {
+          "start": "0x6d8000",
+          "end": "0x700000",
+          "fill": "0xff"
+        },
+        {
+          "start": "0x7e0000",
+          "end": "0x800000",
+          "fill": "0xff"
+        }
+      ],
+      "gpu_intent": "NVIDIA MXM cards or other GPUs that survive stock sleep/wake; no once-per-wake platform reset."
+    }
+  ]
+}

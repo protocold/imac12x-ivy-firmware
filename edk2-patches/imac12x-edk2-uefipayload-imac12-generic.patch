@@ -1,0 +1,1614 @@
+diff --git a/UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.c b/UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.c
+index 5ec49f6ab9..9ddfd883fe 100644
+--- a/UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.c
++++ b/UefiPayloadPkg/Library/CbSerialPortLib/CbSerialPortLib.c
+@@ -14,10 +14,194 @@
+ #include <Library/SerialPortLib.h>
+ 
+ // Upper nibble contains flags
+-#define CBMC_CURSOR_MASK  ((1 << 28) - 1)
+-#define CBMC_OVERFLOW     (1 << 31)
+-
+-STATIC struct cbmem_console  *mCbConsole = NULL;
++#define CBMC_CURSOR_MASK  ((1 << 28) - 1)
++#define CBMC_OVERFLOW     (1 << 31)
++
++#define CB_TAG_CBMEM_ENTRY    0x0031
++#define CBMEM_ID_EHCI_DEBUG   0xE4C1DEB9
++
++#define DBGP_DONE             (1 << 16)
++#define DBGP_ERROR            (1 << 6)
++#define DBGP_GO               (1 << 5)
++#define DBGP_OUT              (1 << 4)
++#define DBGP_LEN_MASK         0x0F
++#define DBGP_PID_GET(Value)   (((Value) >> 16) & 0xFF)
++#define DBGP_PID_SET(Data, Token)  (((Data) << 8) | (Token))
++#define DBGP_EPADDR(Device, Endpoint)  (((Device) << 8) | (Endpoint))
++#define USB_PID_OUT           0xE1
++#define USB_PID_ACK           0xD2
++#define USB_PID_NAK           0x5A
++#define USB_PID_NYET          0x96
++#define USB_PID_DATA_TOGGLE   0x88
++#define DBGP_CONSOLE_EPOUT    1
++
++#pragma pack(1)
++typedef struct {
++  UINT32    Tag;
++  UINT32    Size;
++  UINT64    Address;
++  UINT32    EntrySize;
++  UINT32    Id;
++} CB_CBMEM_ENTRY;
++
++typedef struct {
++  UINT8    Device;
++  UINT8    Endpoint;
++  UINT8    Pid;
++  UINT8    Status;
++  UINT16   Timeout;
++  UINT8    BufferIndex;
++  UINT8    BufferLength;
++  CHAR8    Buffer[8];
++} DBGP_PIPE;
++
++typedef struct {
++  UINT64       EhciBase;
++  UINT64       EhciDebug;
++  DBGP_PIPE    EndpointPipe[4];
++} EHCI_DEBUG_INFO;
++
++typedef struct {
++  volatile UINT32    Control;
++  volatile UINT32    Pids;
++  volatile UINT32    Data03;
++  volatile UINT32    Data47;
++  volatile UINT32    Address;
++} EHCI_DEBUG_PORT;
++#pragma pack()
++
++STATIC struct cbmem_console  *mCbConsole = NULL;
++STATIC EHCI_DEBUG_INFO       *mEhciDebug = NULL;
++
++STATIC
++CB_CBMEM_ENTRY *
++FindCbMemEntry (
++  IN UINT32  Id
++  )
++{
++  struct cb_header  *Header;
++  struct cb_record  *Record;
++  CB_CBMEM_ENTRY    *Entry;
++  UINT8             *RecordPointer;
++  UINTN             Index;
++
++  Header        = (struct cb_header *)GetParameterBase ();
++  RecordPointer = (UINT8 *)Header + Header->header_bytes;
++
++  for (Index = 0; Index < Header->table_entries; Index++) {
++    Record = (struct cb_record *)RecordPointer;
++    if (Record->size < sizeof (*Record)) {
++      return NULL;
++    }
++
++    if ((Record->tag == CB_TAG_CBMEM_ENTRY) &&
++        (Record->size >= sizeof (CB_CBMEM_ENTRY)))
++    {
++      Entry = (CB_CBMEM_ENTRY *)Record;
++      if (Entry->Id == Id) {
++        return Entry;
++      }
++    }
++
++    RecordPointer += Record->size;
++  }
++
++  return NULL;
++}
++
++STATIC
++BOOLEAN
++EhciDebugWritePacket (
++  IN CONST UINT8  *Buffer,
++  IN UINT8        Length
++  )
++{
++  DBGP_PIPE                 *Pipe;
++  volatile EHCI_DEBUG_PORT  *Port;
++  UINT32                    Control;
++  UINT32                    Data03;
++  UINT32                    Data47;
++  UINT32                    Result;
++  UINTN                     Index;
++  UINTN                     Retry;
++  UINTN                     Wait;
++  UINT8                     Pid;
++
++  if ((mEhciDebug == NULL) || (Length == 0) || (Length > 8)) {
++    return FALSE;
++  }
++
++  Pipe = &mEhciDebug->EndpointPipe[DBGP_CONSOLE_EPOUT];
++  Port = (volatile EHCI_DEBUG_PORT *)(UINTN)mEhciDebug->EhciDebug;
++  if ((Port == NULL) || ((Pipe->Status & 0x03) != 0x03)) {
++    return FALSE;
++  }
++
++  Data03 = 0;
++  Data47 = 0;
++  for (Index = 0; (Index < 4) && (Index < Length); Index++) {
++    Data03 |= (UINT32)Buffer[Index] << (8 * Index);
++  }
++
++  for (; (Index < 8) && (Index < Length); Index++) {
++    Data47 |= (UINT32)Buffer[Index] << (8 * (Index - 4));
++  }
++
++  Control       = Port->Control;
++  Control       = (Control & ~DBGP_LEN_MASK) | Length | DBGP_OUT;
++  Port->Data03  = Data03;
++  Port->Data47  = Data47;
++  Port->Address = DBGP_EPADDR (Pipe->Device, Pipe->Endpoint);
++
++  for (Retry = 0; Retry < 10000; Retry++) {
++    Port->Pids    = DBGP_PID_SET (Pipe->Pid, USB_PID_OUT);
++    Port->Control = Control | DBGP_GO;
++
++    for (Wait = 0; Wait < 1000; Wait++) {
++      if ((Port->Control & DBGP_DONE) != 0) {
++        break;
++      }
++    }
++
++    if (Wait == 1000) {
++      return FALSE;
++    }
++
++    Result        = Port->Control;
++    Pid           = (UINT8)DBGP_PID_GET (Port->Pids);
++    Port->Control = Result | DBGP_DONE;
++    if (((Result & DBGP_ERROR) == 0) && (Pid == USB_PID_ACK)) {
++      Pipe->Pid ^= USB_PID_DATA_TOGGLE;
++      return TRUE;
++    }
++
++    if ((Pid != USB_PID_NAK) && (Pid != USB_PID_NYET)) {
++      return FALSE;
++    }
++  }
++
++  return FALSE;
++}
++
++STATIC
++VOID
++EhciDebugWrite (
++  IN CONST UINT8  *Buffer,
++  IN UINTN        NumberOfBytes
++  )
++{
++  UINT8  PacketLength;
++
++  while (NumberOfBytes != 0) {
++    PacketLength = (UINT8)((NumberOfBytes > 8) ? 8 : NumberOfBytes);
++    if (!EhciDebugWritePacket (Buffer, PacketLength)) {
++      return;
++    }
++
++    Buffer        += PacketLength;
++    NumberOfBytes -= PacketLength;
++  }
++}
+ 
+ /**
+   Find coreboot record with given Tag.
+@@ -48,11 +232,12 @@ FindCbTag (
+ **/
+ RETURN_STATUS
+ EFIAPI
+-SerialPortInitialize (
+-  VOID
+-  )
+-{
+-  struct cb_cbmem_ref  *CbMemRef;
++SerialPortInitialize (
++  VOID
++  )
++{
++  struct cb_cbmem_ref  *CbMemRef;
++  CB_CBMEM_ENTRY       *EhciDebugEntry;
+ 
+   // The coreboot table contains large structures as references
+   CbMemRef = FindCbTag (CB_TAG_CBMEM_CONSOLE);
+@@ -61,11 +246,18 @@ SerialPortInitialize (
+   }
+ 
+   mCbConsole = (VOID *)(UINTN)CbMemRef->cbmem_addr;  // Support PEI and DXE
+-  if (mCbConsole == NULL) {
+-    return RETURN_DEVICE_ERROR;
+-  }
+-
+-  return RETURN_SUCCESS;
++  if (mCbConsole == NULL) {
++    return RETURN_DEVICE_ERROR;
++  }
++
++  EhciDebugEntry = FindCbMemEntry (CBMEM_ID_EHCI_DEBUG);
++  if ((EhciDebugEntry != NULL) &&
++      (EhciDebugEntry->EntrySize >= sizeof (EHCI_DEBUG_INFO)))
++  {
++    mEhciDebug = (EHCI_DEBUG_INFO *)(UINTN)EhciDebugEntry->Address;
++  }
++
++  return RETURN_SUCCESS;
+ }
+ 
+ /**
+@@ -133,10 +325,13 @@ SerialPortWrite (
+     Flags |= CBMC_OVERFLOW;
+   }
+ 
+-  mCbConsole->cursor = Flags | Cursor;
+-
+-  return NumberOfBytes;
+-}
++  mCbConsole->cursor = Flags | Cursor;
++
++  // Preserve the live coreboot FT232H console into the UEFI payload.
++  EhciDebugWrite (Buffer, NumberOfBytes);
++
++  return NumberOfBytes;
++}
+ 
+ /**
+   Read data from serial device and save the datas in buffer.
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+index ce30fc76db..b753647c79 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManager.c
+@@ -1,604 +1,654 @@
+-/** @file
+-  This file include all platform action which can be customized
+-  by IBV/OEM.
+-
+-Copyright (c) 2015 - 2023, Intel Corporation. All rights reserved.<BR>
+-SPDX-License-Identifier: BSD-2-Clause-Patent
+-
+-**/
+-
+-#include "PlatformBootManager.h"
+-#include "PlatformConsole.h"
+-#include <Protocol/FirmwareVolume2.h>
+-
+-/**
+-  Signal EndOfDxe event and install SMM Ready to lock protocol.
+-
+-**/
+-VOID
+-InstallReadyToLock (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                Status;
+-  EFI_HANDLE                Handle;
+-  EFI_SMM_ACCESS2_PROTOCOL  *SmmAccess;
+-
+-  DEBUG ((DEBUG_INFO, "InstallReadyToLock  entering......\n"));
+-  //
+-  // Inform the SMM infrastructure that we're entering BDS and may run 3rd party code hereafter
+-  // Since PI1.2.1, we need signal EndOfDxe as ExitPmAuth
+-  //
+-  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
+-  DEBUG ((DEBUG_INFO, "All EndOfDxe callbacks have returned successfully\n"));
+-
+-  //
+-  // Install DxeSmmReadyToLock protocol in order to lock SMM
+-  //
+-  Status = gBS->LocateProtocol (&gEfiSmmAccess2ProtocolGuid, NULL, (VOID **)&SmmAccess);
+-  if (!EFI_ERROR (Status)) {
+-    Handle = NULL;
+-    Status = gBS->InstallProtocolInterface (
+-                    &Handle,
+-                    &gEfiDxeSmmReadyToLockProtocolGuid,
+-                    EFI_NATIVE_INTERFACE,
+-                    NULL
+-                    );
+-    ASSERT_EFI_ERROR (Status);
+-  }
+-
+-  DEBUG ((DEBUG_INFO, "InstallReadyToLock  end\n"));
+-  return;
+-}
+-
+-/**
+-  Return the index of the load option in the load option array.
+-
+-  The function consider two load options are equal when the
+-  OptionType, Attributes, Description, FilePath and OptionalData are equal.
+-
+-  @param Key    Pointer to the load option to be found.
+-  @param Array  Pointer to the array of load options to be found.
+-  @param Count  Number of entries in the Array.
+-
+-  @retval -1          Key wasn't found in the Array.
+-  @retval 0 ~ Count-1 The index of the Key in the Array.
+-**/
+-INTN
+-PlatformFindLoadOption (
+-  IN CONST EFI_BOOT_MANAGER_LOAD_OPTION  *Key,
+-  IN CONST EFI_BOOT_MANAGER_LOAD_OPTION  *Array,
+-  IN UINTN                               Count
+-  )
+-{
+-  UINTN  Index;
+-
+-  for (Index = 0; Index < Count; Index++) {
+-    if ((Key->OptionType == Array[Index].OptionType) &&
+-        (Key->Attributes == Array[Index].Attributes) &&
+-        (StrCmp (Key->Description, Array[Index].Description) == 0) &&
+-        (CompareMem (Key->FilePath, Array[Index].FilePath, GetDevicePathSize (Key->FilePath)) == 0) &&
+-        (Key->OptionalDataSize == Array[Index].OptionalDataSize) &&
+-        (CompareMem (Key->OptionalData, Array[Index].OptionalData, Key->OptionalDataSize) == 0))
+-    {
+-      return (INTN)Index;
+-    }
+-  }
+-
+-  return -1;
+-}
+-
+-/**
+-  Get the FV device path for a file identified by FileGuid.
+-
+-  @param  FileGuid   The GUID of the file to locate.
+-
+-  @return   A pointer to device path structure or NULL when not found.
+-**/
+-EFI_DEVICE_PATH_PROTOCOL *
+-BdsGetFvFileDevicePath (
+-  IN EFI_GUID  *FileGuid
+-  )
+-{
+-  UINTN                          FvHandleCount;
+-  EFI_HANDLE                     *FvHandleBuffer;
+-  UINTN                          Index;
+-  EFI_STATUS                     Status;
+-  EFI_FIRMWARE_VOLUME2_PROTOCOL  *Fv;
+-  UINTN                          Size;
+-  UINT32                         AuthenticationStatus;
+-  EFI_DEVICE_PATH_PROTOCOL       *DevicePath;
+-  EFI_FV_FILETYPE                FoundType;
+-  EFI_FV_FILE_ATTRIBUTES         FileAttributes;
+-
+-  Status = EFI_SUCCESS;
+-  gBS->LocateHandleBuffer (
+-         ByProtocol,
+-         &gEfiFirmwareVolume2ProtocolGuid,
+-         NULL,
+-         &FvHandleCount,
+-         &FvHandleBuffer
+-         );
+-
+-  for (Index = 0; Index < FvHandleCount; Index++) {
+-    Size = 0;
+-    gBS->HandleProtocol (
+-           FvHandleBuffer[Index],
+-           &gEfiFirmwareVolume2ProtocolGuid,
+-           (VOID **)&Fv
+-           );
+-    Status = Fv->ReadFile (
+-                   Fv,
+-                   FileGuid,
+-                   NULL,
+-                   &Size,
+-                   &FoundType,
+-                   &FileAttributes,
+-                   &AuthenticationStatus
+-                   );
+-    if (!EFI_ERROR (Status)) {
+-      //
+-      // Found the shell file
+-      //
+-      break;
+-    }
+-  }
+-
+-  if (EFI_ERROR (Status)) {
+-    if (FvHandleCount) {
+-      FreePool (FvHandleBuffer);
+-    }
+-
+-    return NULL;
+-  }
+-
+-  DevicePath = DevicePathFromHandle (FvHandleBuffer[Index]);
+-
+-  if (FvHandleCount) {
+-    FreePool (FvHandleBuffer);
+-  }
+-
+-  return DevicePath;
+-}
+-
+-/**
+-  Register a boot option using a file GUID in the FV.
+-
+-  @param FileGuid     The file GUID name in FV.
+-  @param Description  The boot option description.
+-  @param Attributes   The attributes used for the boot option loading.
+-**/
+-VOID
+-PlatformRegisterFvBootOption (
+-  EFI_GUID  *FileGuid,
+-  CHAR16    *Description,
+-  UINT32    Attributes
+-  )
+-{
+-  EFI_STATUS                         Status;
+-  UINTN                              OptionIndex;
+-  EFI_BOOT_MANAGER_LOAD_OPTION       NewOption;
+-  EFI_BOOT_MANAGER_LOAD_OPTION       *BootOptions;
+-  UINTN                              BootOptionCount;
+-  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  FileNode;
+-  EFI_DEVICE_PATH_PROTOCOL           *DevicePath;
+-
+-  DevicePath = BdsGetFvFileDevicePath (FileGuid);
+-  if (DevicePath == NULL) {
+-    return;
+-  }
+-
+-  EfiInitializeFwVolDevicepathNode (&FileNode, FileGuid);
+-  DevicePath = AppendDevicePathNode (
+-                 DevicePath,
+-                 (EFI_DEVICE_PATH_PROTOCOL *)&FileNode
+-                 );
+-  if (DevicePath == NULL) {
+-    return;
+-  }
+-
+-  Status = EfiBootManagerInitializeLoadOption (
+-             &NewOption,
+-             LoadOptionNumberUnassigned,
+-             LoadOptionTypeBoot,
+-             Attributes,
+-             Description,
+-             DevicePath,
+-             NULL,
+-             0
+-             );
+-  if (DevicePath != NULL) {
+-    FreePool (DevicePath);
+-  }
+-  if (!EFI_ERROR (Status)) {
+-    BootOptions = EfiBootManagerGetLoadOptions (&BootOptionCount, LoadOptionTypeBoot);
+-
+-    OptionIndex = PlatformFindLoadOption (&NewOption, BootOptions, BootOptionCount);
+-
+-    if (OptionIndex == -1) {
+-      Status = EfiBootManagerAddLoadOptionVariable (&NewOption, (UINTN)-1);
+-      ASSERT_EFI_ERROR (Status);
+-    }
+-
+-    EfiBootManagerFreeLoadOption (&NewOption);
+-    EfiBootManagerFreeLoadOptions (BootOptions, BootOptionCount);
+-  }
+-}
+-
+-EFI_HANDLE BootManagerEntryNotifyHandle1;
+-EFI_HANDLE BootManagerEntryNotifyHandle2;
+-EFI_HANDLE BootManagerContinueNotifyHandle;
+-
+-VOID
+-PlatformUnregisterBootManagerEntryNotifyCallback (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                         Status;
+-  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
+-
+-  Status = gBS->LocateProtocol (
+-                  &gEfiSimpleTextInputExProtocolGuid,
+-                  NULL,
+-                  (VOID **)&SimpleEx
+-                  );
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle1);
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle2);
+-    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerContinueNotifyHandle);
+-  }
+-}
+-
+-EFI_STATUS
+-EFIAPI
+-BootManagerContinueNotifyCallback (
+-  EFI_KEY_DATA *KeyData
+-  )
+-{
+-  //
+-  // The user chose to boot directly, so clear the boot prompt text just like
+-  // when entering the Boot Manager Menu.
+-  //
+-  BootLogoClearProgress ();
+-
+-  return EFI_SUCCESS;
+-}
+-
+-EFI_STATUS
+-EFIAPI
+-BootManagerEntryNotifyCallback (
+-  EFI_KEY_DATA *KeyData
+-  )
+-{
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
+-
+-  //
+-  // We can't call UnregisterKeyNotify () from this handler,
+-  // so work around it by only updating the progress message once
+-  //
+-  static UINTN UpdateProgressMessage = 1;
+-
+-  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
+-  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
+-
+-  if (UpdateProgressMessage) {
+-    BootLogoUpdateProgress (
+-      White,
+-      Black,
+-      L"Entering Setup, Please Wait...",
+-      White,
+-      0,
+-      0
+-      );
+-    UpdateProgressMessage = 0;
+-  }
+-
+-  return EFI_SUCCESS;
+-}
+-
+-VOID
+-PlatformRegisterBootManagerEntryNotifyCallback (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                         Status;
+-  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
+-  EFI_KEY_DATA                       KeyData;
+-
+-  Status = gBS->LocateProtocol (
+-                  &gEfiSimpleTextInputExProtocolGuid,
+-                  NULL,
+-                  (VOID **)&SimpleEx
+-                  );
+-  if (EFI_ERROR (Status)) {
+-    return;
+-  }
+-
+-  KeyData.Key.UnicodeChar         = CHAR_NULL;
+-  KeyData.KeyState.KeyShiftState  = 0;
+-  KeyData.KeyState.KeyToggleState = 0;
+-
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    KeyData.Key.ScanCode = SCAN_ESC;
+-  } else {
+-    KeyData.Key.ScanCode = SCAN_F2;
+-  }
+-
+-  Status = SimpleEx->RegisterKeyNotify (
+-                       SimpleEx,
+-                       &KeyData,
+-                       BootManagerEntryNotifyCallback,
+-                       &BootManagerEntryNotifyHandle1
+-                       );
+-
+-  KeyData.Key.ScanCode = SCAN_DOWN;
+-
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->RegisterKeyNotify (
+-                         SimpleEx,
+-                         &KeyData,
+-                         BootManagerEntryNotifyCallback,
+-                         &BootManagerEntryNotifyHandle2
+-                         );
+-  }
+-
+-  //
+-  // Clear the boot prompt text when the user presses ENTER to boot directly.
+-  //
+-  KeyData.Key.ScanCode    = SCAN_NULL;
+-  KeyData.Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
+-
+-  if (!EFI_ERROR (Status)) {
+-    Status = SimpleEx->RegisterKeyNotify (
+-                         SimpleEx,
+-                         &KeyData,
+-                         BootManagerContinueNotifyCallback,
+-                         &BootManagerContinueNotifyHandle
+-                         );
+-  }
+-}
+-
+-/**
+-  Do the platform specific action before the console is connected.
+-
+-  Such as:
+-    Update console variable;
+-    Register new Driver#### or Boot####;
+-    Signal ReadyToLock event.
+-**/
+-VOID
+-EFIAPI
+-PlatformBootManagerBeforeConsole (
+-  VOID
+-  )
+-{
+-  EFI_STATUS                    Status;
+-  EFI_INPUT_KEY                 Enter;
+-  EFI_INPUT_KEY                 CustomKey;
+-  EFI_INPUT_KEY                 Down;
+-  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
+-
+-  //
+-  // Register ENTER as CONTINUE key
+-  //
+-  Enter.ScanCode    = SCAN_NULL;
+-  Enter.UnicodeChar = CHAR_CARRIAGE_RETURN;
+-  EfiBootManagerRegisterContinueKeyOption (0, &Enter, NULL);
+-
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    //
+-    // Map Esc to Boot Manager Menu
+-    //
+-    CustomKey.ScanCode    = SCAN_ESC;
+-    CustomKey.UnicodeChar = CHAR_NULL;
+-  } else {
+-    //
+-    // Map Esc to Boot Manager Menu
+-    //
+-    CustomKey.ScanCode    = SCAN_F2;
+-    CustomKey.UnicodeChar = CHAR_NULL;
+-  }
+-
+-  EfiBootManagerGetBootManagerMenu (&BootOption);
+-  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &CustomKey, NULL);
+-
+-  //
+-  // Also add Down key to Boot Manager Menu since some serial terminals don't support F2 key.
+-  //
+-  Down.ScanCode    = SCAN_DOWN;
+-  Down.UnicodeChar = CHAR_NULL;
+-  EfiBootManagerGetBootManagerMenu (&BootOption);
+-  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &Down, NULL);
+-
+-  //
+-  // Process update capsules that don't contain embedded drivers.
+-  //
+-  if (GetBootModeHob () == BOOT_ON_FLASH_UPDATE) {
+-    // TODO: when enabling capsule support for laptops, add a battery check here
+-    Status = ProcessCapsules ();
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((DEBUG_ERROR, "%a(): ProcessCapsule() failed with: %r\n", __func__, Status));
+-    }
+-  }
+-
+-  //
+-  // Register a callback to show a message when the Boot Manager Menu hotkey is pressed.
+-  //
+-  PlatformRegisterBootManagerEntryNotifyCallback ();
+-
+-  //
+-  // Install ready to lock.
+-  // This needs to be done before option rom dispatched.
+-  //
+-  InstallReadyToLock ();
+-
+-  //
+-  // Dispatch deferred images after EndOfDxe event and ReadyToLock installation.
+-  //
+-  EfiBootManagerDispatchDeferredImages ();
+-
+-  PlatformConsoleInit ();
+-}
+-
+-/**
+-  Do the platform specific action after the console is connected.
+-
+-  Such as:
+-    Dynamically switch output mode;
+-    Signal console ready platform customized event;
+-    Run diagnostics like memory testing;
+-    Connect certain devices;
+-    Dispatch additional option roms.
+-**/
+-VOID
+-EFIAPI
+-PlatformBootManagerAfterConsole (
+-  VOID
+-  )
+-{
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
+-  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
+-  EDKII_PLATFORM_LOGO_PROTOCOL   *PlatformLogo;
+-  EFI_STATUS                     Status;
+-
+-  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
+-  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
+-
+-  Status = gBS->LocateProtocol (&gEdkiiPlatformLogoProtocolGuid, NULL, (VOID **)&PlatformLogo);
+-
+-  if (!EFI_ERROR (Status)) {
+-    gST->ConOut->ClearScreen (gST->ConOut);
+-    BootLogoEnableLogo ();
+-  }
+-
+-  EfiBootManagerConnectAll ();
+-  EfiBootManagerRefreshAllBootOption ();
+-
+-  //
+-  // Active BOOT_ON_FLASH_UPDATE mode means that at least one capsule has been
+-  // discovered by a bootloader and passed for further processing into EDK which
+-  // created EFI_HOB_TYPE_UEFI_CAPSULE HOB(s).
+-  //
+-  // Process update capsules that weren't processed on the first call to
+-  // ProcessCapsules() in PlatformBootManagerBeforeConsole().
+-  //
+-  if (GetBootModeHob () == BOOT_ON_FLASH_UPDATE) {
+-    // TODO: when enabling capsule support for laptops, add a battery check here
+-    Status = ProcessCapsules ();
+-    if (EFI_ERROR (Status)) {
+-      DEBUG ((DEBUG_ERROR, "%a(): ProcessCapsule() failed with: %r\n", __func__, Status));
+-    }
+-
+-    //
+-    // Reset the system to disable SMI handler in order to exclude the
+-    // possibility of it being used outside of the firmware.
+-    //
+-    // In practice, this will rarely execute because even the first
+-    // ProcessCapsules() invocation might do a reset if all capsules were
+-    // processed and at least one of them needed a reset.  This is just to catch
+-    // a case when this doesn't happen which is possible on error.
+-    //
+-    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+-  }
+-
+-  //
+-  // Process TPM PPI request
+-  //
+-  Status=TcgPhysicalPresenceLibProcessRequest (); // Check for TPM1.2 First
+-  if (EFI_ERROR (Status)) {
+-	  Tcg2PhysicalPresenceLibProcessRequest (NULL); //Check for TPM2.0
+-  }
+-
+-  //
+-  // Register UEFI Shell
+-  //
+-  PlatformRegisterFvBootOption (&gUefiShellFileGuid, L"UEFI Shell", LOAD_OPTION_ACTIVE);
+-
+-  //
+-  // Register iPXE if the binary is present in the firmware volume.
+-  //
+-  if ((PcdGetPtr (PcdiPXEFile) != NULL) && (PcdGetPtr (PcdiPXEOptionName) != NULL)) {
+-    PlatformRegisterFvBootOption (
+-      (EFI_GUID *)PcdGetPtr (PcdiPXEFile),
+-      (CHAR16 *)PcdGetPtr (PcdiPXEOptionName),
+-      LOAD_OPTION_ACTIVE
+-      );
+-  }
+-
+-  if (FixedPcdGetBool (PcdBootManagerEscape)) {
+-    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
+-      Print (
+-        L"\n"
+-        L"    Esc              to enter Setup Option Menu.\n"
+-        L"    ENTER            to boot directly.\n"
+-        L"\n"
+-        );
+-    } else {
+-      BootLogoUpdateProgress (
+-        White,
+-        Black,
+-        L"Press ESC for Boot Options/Settings",
+-        White,
+-        0,
+-        0
+-        );
+-    }
+-  } else {
+-    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
+-      Print (
+-        L"\n"
+-        L"    F2 or Down      to enter Setup Option Menu.\n"
+-        L"    ENTER           to boot directly.\n"
+-        L"\n"
+-        );
+-    } else {
+-      BootLogoUpdateProgress (
+-        White,
+-        Black,
+-        L"Press F2 or Down for Boot Options/Settings",
+-        White,
+-        0,
+-        0
+-        );
+-    }
+-  }
+-
+-  // invoke SMM handler to put BYT eMMC/SD devices into ACPI mode for OS
+-  IoWrite8(0xb2, 0xcd);
+-}
+-
+-/**
+-  This function is called each second during the boot manager waits the timeout.
+-
+-  @param TimeoutRemain  The remaining timeout.
+-**/
+-VOID
+-EFIAPI
+-PlatformBootManagerWaitCallback (
+-  UINT16  TimeoutRemain
+-  )
+-{
+-  if (TimeoutRemain == 0) {
+-    BootLogoClearProgress ();
+-    PlatformUnregisterBootManagerEntryNotifyCallback ();
+-  }
+-
+-  return;
+-}
+-
+-/**
+-  The function is called when no boot option could be launched,
+-  including platform recovery options and options pointing to applications
+-  built into firmware volumes.
+-
+-  If this function returns, BDS attempts to enter an infinite loop.
+-**/
+-VOID
+-EFIAPI
+-PlatformBootManagerUnableToBoot (
+-  VOID
+-  )
+-{
+-  return;
+-}
++/** @file
++  This file include all platform action which can be customized
++  by IBV/OEM.
++
++Copyright (c) 2015 - 2023, Intel Corporation. All rights reserved.<BR>
++SPDX-License-Identifier: BSD-2-Clause-Patent
++
++**/
++
++#include "PlatformBootManager.h"
++#include "PlatformConsole.h"
++#include <Protocol/FirmwareVolume2.h>
++#include <Protocol/UsbIo.h>
++
++/**
++  Signal EndOfDxe event and install SMM Ready to lock protocol.
++
++**/
++VOID
++InstallReadyToLock (
++  VOID
++  )
++{
++  EFI_STATUS                Status;
++  EFI_HANDLE                Handle;
++  EFI_SMM_ACCESS2_PROTOCOL  *SmmAccess;
++
++  DEBUG ((DEBUG_INFO, "InstallReadyToLock  entering......\n"));
++  //
++  // Inform the SMM infrastructure that we're entering BDS and may run 3rd party code hereafter
++  // Since PI1.2.1, we need signal EndOfDxe as ExitPmAuth
++  //
++  EfiEventGroupSignal (&gEfiEndOfDxeEventGroupGuid);
++  DEBUG ((DEBUG_INFO, "All EndOfDxe callbacks have returned successfully\n"));
++
++  //
++  // Install DxeSmmReadyToLock protocol in order to lock SMM
++  //
++  Status = gBS->LocateProtocol (&gEfiSmmAccess2ProtocolGuid, NULL, (VOID **)&SmmAccess);
++  if (!EFI_ERROR (Status)) {
++    Handle = NULL;
++    Status = gBS->InstallProtocolInterface (
++                    &Handle,
++                    &gEfiDxeSmmReadyToLockProtocolGuid,
++                    EFI_NATIVE_INTERFACE,
++                    NULL
++                    );
++    ASSERT_EFI_ERROR (Status);
++  }
++
++  DEBUG ((DEBUG_INFO, "InstallReadyToLock  end\n"));
++  return;
++}
++
++/**
++  Return the index of the load option in the load option array.
++
++  The function consider two load options are equal when the
++  OptionType, Attributes, Description, FilePath and OptionalData are equal.
++
++  @param Key    Pointer to the load option to be found.
++  @param Array  Pointer to the array of load options to be found.
++  @param Count  Number of entries in the Array.
++
++  @retval -1          Key wasn't found in the Array.
++  @retval 0 ~ Count-1 The index of the Key in the Array.
++**/
++INTN
++PlatformFindLoadOption (
++  IN CONST EFI_BOOT_MANAGER_LOAD_OPTION  *Key,
++  IN CONST EFI_BOOT_MANAGER_LOAD_OPTION  *Array,
++  IN UINTN                               Count
++  )
++{
++  UINTN  Index;
++
++  for (Index = 0; Index < Count; Index++) {
++    if ((Key->OptionType == Array[Index].OptionType) &&
++        (Key->Attributes == Array[Index].Attributes) &&
++        (StrCmp (Key->Description, Array[Index].Description) == 0) &&
++        (CompareMem (Key->FilePath, Array[Index].FilePath, GetDevicePathSize (Key->FilePath)) == 0) &&
++        (Key->OptionalDataSize == Array[Index].OptionalDataSize) &&
++        (CompareMem (Key->OptionalData, Array[Index].OptionalData, Key->OptionalDataSize) == 0))
++    {
++      return (INTN)Index;
++    }
++  }
++
++  return -1;
++}
++
++/**
++  Get the FV device path for a file identified by FileGuid.
++
++  @param  FileGuid   The GUID of the file to locate.
++
++  @return   A pointer to device path structure or NULL when not found.
++**/
++EFI_DEVICE_PATH_PROTOCOL *
++BdsGetFvFileDevicePath (
++  IN EFI_GUID  *FileGuid
++  )
++{
++  UINTN                          FvHandleCount;
++  EFI_HANDLE                     *FvHandleBuffer;
++  UINTN                          Index;
++  EFI_STATUS                     Status;
++  EFI_FIRMWARE_VOLUME2_PROTOCOL  *Fv;
++  UINTN                          Size;
++  UINT32                         AuthenticationStatus;
++  EFI_DEVICE_PATH_PROTOCOL       *DevicePath;
++  EFI_FV_FILETYPE                FoundType;
++  EFI_FV_FILE_ATTRIBUTES         FileAttributes;
++
++  Status = EFI_SUCCESS;
++  gBS->LocateHandleBuffer (
++         ByProtocol,
++         &gEfiFirmwareVolume2ProtocolGuid,
++         NULL,
++         &FvHandleCount,
++         &FvHandleBuffer
++         );
++
++  for (Index = 0; Index < FvHandleCount; Index++) {
++    Size = 0;
++    gBS->HandleProtocol (
++           FvHandleBuffer[Index],
++           &gEfiFirmwareVolume2ProtocolGuid,
++           (VOID **)&Fv
++           );
++    Status = Fv->ReadFile (
++                   Fv,
++                   FileGuid,
++                   NULL,
++                   &Size,
++                   &FoundType,
++                   &FileAttributes,
++                   &AuthenticationStatus
++                   );
++    if (!EFI_ERROR (Status)) {
++      //
++      // Found the shell file
++      //
++      break;
++    }
++  }
++
++  if (EFI_ERROR (Status)) {
++    if (FvHandleCount) {
++      FreePool (FvHandleBuffer);
++    }
++
++    return NULL;
++  }
++
++  DevicePath = DevicePathFromHandle (FvHandleBuffer[Index]);
++
++  if (FvHandleCount) {
++    FreePool (FvHandleBuffer);
++  }
++
++  return DevicePath;
++}
++
++/**
++  Register a boot option using a file GUID in the FV.
++
++  @param FileGuid     The file GUID name in FV.
++  @param Description  The boot option description.
++  @param Attributes   The attributes used for the boot option loading.
++**/
++VOID
++PlatformRegisterFvBootOption (
++  EFI_GUID  *FileGuid,
++  CHAR16    *Description,
++  UINT32    Attributes
++  )
++{
++  EFI_STATUS                         Status;
++  UINTN                              OptionIndex;
++  EFI_BOOT_MANAGER_LOAD_OPTION       NewOption;
++  EFI_BOOT_MANAGER_LOAD_OPTION       *BootOptions;
++  UINTN                              BootOptionCount;
++  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH  FileNode;
++  EFI_DEVICE_PATH_PROTOCOL           *DevicePath;
++
++  DevicePath = BdsGetFvFileDevicePath (FileGuid);
++  if (DevicePath == NULL) {
++    return;
++  }
++
++  EfiInitializeFwVolDevicepathNode (&FileNode, FileGuid);
++  DevicePath = AppendDevicePathNode (
++                 DevicePath,
++                 (EFI_DEVICE_PATH_PROTOCOL *)&FileNode
++                 );
++  if (DevicePath == NULL) {
++    return;
++  }
++
++  Status = EfiBootManagerInitializeLoadOption (
++             &NewOption,
++             LoadOptionNumberUnassigned,
++             LoadOptionTypeBoot,
++             Attributes,
++             Description,
++             DevicePath,
++             NULL,
++             0
++             );
++  if (DevicePath != NULL) {
++    FreePool (DevicePath);
++  }
++  if (!EFI_ERROR (Status)) {
++    BootOptions = EfiBootManagerGetLoadOptions (&BootOptionCount, LoadOptionTypeBoot);
++
++    OptionIndex = PlatformFindLoadOption (&NewOption, BootOptions, BootOptionCount);
++
++    if (OptionIndex == -1) {
++      Status = EfiBootManagerAddLoadOptionVariable (&NewOption, (UINTN)-1);
++      ASSERT_EFI_ERROR (Status);
++    }
++
++    EfiBootManagerFreeLoadOption (&NewOption);
++    EfiBootManagerFreeLoadOptions (BootOptions, BootOptionCount);
++  }
++}
++
++EFI_HANDLE BootManagerEntryNotifyHandle1;
++EFI_HANDLE BootManagerEntryNotifyHandle2;
++EFI_HANDLE BootManagerContinueNotifyHandle;
++
++VOID
++PlatformUnregisterBootManagerEntryNotifyCallback (
++  VOID
++  )
++{
++  EFI_STATUS                         Status;
++  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
++
++  Status = gBS->LocateProtocol (
++                  &gEfiSimpleTextInputExProtocolGuid,
++                  NULL,
++                  (VOID **)&SimpleEx
++                  );
++  if (!EFI_ERROR (Status)) {
++    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle1);
++    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerEntryNotifyHandle2);
++    Status = SimpleEx->UnregisterKeyNotify (SimpleEx, BootManagerContinueNotifyHandle);
++  }
++}
++
++EFI_STATUS
++EFIAPI
++BootManagerContinueNotifyCallback (
++  EFI_KEY_DATA *KeyData
++  )
++{
++  //
++  // The user chose to boot directly, so clear the boot prompt text just like
++  // when entering the Boot Manager Menu.
++  //
++  BootLogoClearProgress ();
++
++  return EFI_SUCCESS;
++}
++
++EFI_STATUS
++EFIAPI
++BootManagerEntryNotifyCallback (
++  EFI_KEY_DATA *KeyData
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
++
++  //
++  // We can't call UnregisterKeyNotify () from this handler,
++  // so work around it by only updating the progress message once
++  //
++  static UINTN UpdateProgressMessage = 1;
++
++  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
++  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
++
++  if (UpdateProgressMessage) {
++    BootLogoUpdateProgress (
++      White,
++      Black,
++      L"Entering Setup, Please Wait...",
++      White,
++      0,
++      0
++      );
++    UpdateProgressMessage = 0;
++  }
++
++  return EFI_SUCCESS;
++}
++
++VOID
++PlatformRegisterBootManagerEntryNotifyCallback (
++  VOID
++  )
++{
++  EFI_STATUS                         Status;
++  EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL  *SimpleEx;
++  EFI_KEY_DATA                       KeyData;
++
++  Status = gBS->LocateProtocol (
++                  &gEfiSimpleTextInputExProtocolGuid,
++                  NULL,
++                  (VOID **)&SimpleEx
++                  );
++  if (EFI_ERROR (Status)) {
++    return;
++  }
++
++  KeyData.Key.UnicodeChar         = CHAR_NULL;
++  KeyData.KeyState.KeyShiftState  = 0;
++  KeyData.KeyState.KeyToggleState = 0;
++
++  if (FixedPcdGetBool (PcdBootManagerEscape)) {
++    KeyData.Key.ScanCode = SCAN_ESC;
++  } else {
++    KeyData.Key.ScanCode = SCAN_F2;
++  }
++
++  Status = SimpleEx->RegisterKeyNotify (
++                       SimpleEx,
++                       &KeyData,
++                       BootManagerEntryNotifyCallback,
++                       &BootManagerEntryNotifyHandle1
++                       );
++
++  KeyData.Key.ScanCode = SCAN_DOWN;
++
++  if (!EFI_ERROR (Status)) {
++    Status = SimpleEx->RegisterKeyNotify (
++                         SimpleEx,
++                         &KeyData,
++                         BootManagerEntryNotifyCallback,
++                         &BootManagerEntryNotifyHandle2
++                         );
++  }
++
++  //
++  // Clear the boot prompt text when the user presses ENTER to boot directly.
++  //
++  KeyData.Key.ScanCode    = SCAN_NULL;
++  KeyData.Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
++
++  if (!EFI_ERROR (Status)) {
++    Status = SimpleEx->RegisterKeyNotify (
++                         SimpleEx,
++                         &KeyData,
++                         BootManagerContinueNotifyCallback,
++                         &BootManagerContinueNotifyHandle
++                         );
++  }
++}
++
++/**
++  Do the platform specific action before the console is connected.
++
++  Such as:
++    Update console variable;
++    Register new Driver#### or Boot####;
++    Signal ReadyToLock event.
++**/
++VOID
++EFIAPI
++PlatformBootManagerBeforeConsole (
++  VOID
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_INPUT_KEY                 Enter;
++  EFI_INPUT_KEY                 CustomKey;
++  EFI_INPUT_KEY                 Down;
++  EFI_BOOT_MANAGER_LOAD_OPTION  BootOption;
++
++  //
++  // Register ENTER as CONTINUE key
++  //
++  Enter.ScanCode    = SCAN_NULL;
++  Enter.UnicodeChar = CHAR_CARRIAGE_RETURN;
++  EfiBootManagerRegisterContinueKeyOption (0, &Enter, NULL);
++
++  if (FixedPcdGetBool (PcdBootManagerEscape)) {
++    //
++    // Map Esc to Boot Manager Menu
++    //
++    CustomKey.ScanCode    = SCAN_ESC;
++    CustomKey.UnicodeChar = CHAR_NULL;
++  } else {
++    //
++    // Map Esc to Boot Manager Menu
++    //
++    CustomKey.ScanCode    = SCAN_F2;
++    CustomKey.UnicodeChar = CHAR_NULL;
++  }
++
++  EfiBootManagerGetBootManagerMenu (&BootOption);
++  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &CustomKey, NULL);
++
++  //
++  // Also add Down key to Boot Manager Menu since some serial terminals don't support F2 key.
++  //
++  Down.ScanCode    = SCAN_DOWN;
++  Down.UnicodeChar = CHAR_NULL;
++  EfiBootManagerGetBootManagerMenu (&BootOption);
++  EfiBootManagerAddKeyOptionVariable (NULL, (UINT16)BootOption.OptionNumber, 0, &Down, NULL);
++
++  //
++  // Process update capsules that don't contain embedded drivers.
++  //
++  if (GetBootModeHob () == BOOT_ON_FLASH_UPDATE) {
++    // TODO: when enabling capsule support for laptops, add a battery check here
++    Status = ProcessCapsules ();
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "%a(): ProcessCapsule() failed with: %r\n", __func__, Status));
++    }
++  }
++
++  //
++  // Register a callback to show a message when the Boot Manager Menu hotkey is pressed.
++  //
++  PlatformRegisterBootManagerEntryNotifyCallback ();
++
++  //
++  // Install ready to lock.
++  // This needs to be done before option rom dispatched.
++  //
++  InstallReadyToLock ();
++
++  //
++  // Dispatch deferred images after EndOfDxe event and ReadyToLock installation.
++  //
++  EfiBootManagerDispatchDeferredImages ();
++
++  PlatformConsoleInit ();
++}
++
++/**
++  Do the platform specific action after the console is connected.
++
++  Such as:
++    Dynamically switch output mode;
++    Signal console ready platform customized event;
++    Run diagnostics like memory testing;
++    Connect certain devices;
++    Dispatch additional option roms.
++**/
++VOID
++EFIAPI
++PlatformBootManagerAfterConsole (
++  VOID
++  )
++{
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  Black;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL  White;
++  EDKII_PLATFORM_LOGO_PROTOCOL   *PlatformLogo;
++  EFI_STATUS                     Status;
++
++  Black.Blue = Black.Green = Black.Red = Black.Reserved = 0;
++  White.Blue = White.Green = White.Red = White.Reserved = 0xFF;
++
++  Status = gBS->LocateProtocol (&gEdkiiPlatformLogoProtocolGuid, NULL, (VOID **)&PlatformLogo);
++
++  if (!EFI_ERROR (Status)) {
++    gST->ConOut->ClearScreen (gST->ConOut);
++    BootLogoEnableLogo ();
++  }
++
++  EfiBootManagerConnectAll ();
++
++  //
++  // iMac12,x: USB devices sit behind chained hubs whose port power-up and
++  // enumeration complete asynchronously, after the first ConnectAll returns.
++  // A single RefreshAllBootOption then builds no boot option for a bootable
++  // USB device and the machine waits in vain at the boot prompt. Wait until
++  // the USB device handle count stops growing (quiet for two consecutive
++  // polls, capped at ~4 s), reconnecting each round so late devices get
++  // their drivers bound, before refreshing boot options.
++  //
++  {
++    UINTN   PrevCount;
++    UINTN   Count;
++    UINTN   Quiet;
++    UINTN   Round;
++    UINTN   HandleCount;
++    EFI_HANDLE  *HandleBuffer;
++
++    PrevCount = 0;
++    Quiet     = 0;
++    for (Round = 0; Round < 10; Round++) {
++      Count = 0;
++      HandleBuffer = NULL;
++      if (!EFI_ERROR (gBS->LocateHandleBuffer (
++                            ByProtocol,
++                            &gEfiUsbIoProtocolGuid,
++                            NULL,
++                            &HandleCount,
++                            &HandleBuffer
++                            ))) {
++        Count = HandleCount;
++        if (HandleBuffer != NULL) {
++          FreePool (HandleBuffer);
++        }
++      }
++      DEBUG ((DEBUG_INFO, "iMac12,x USB settle: round %u, %u USB handles\n", Round, Count));
++      if ((Count == PrevCount) && (Count != 0)) {
++        if (++Quiet >= 2) {
++          break;
++        }
++      } else {
++        Quiet = 0;
++      }
++      PrevCount = Count;
++      gBS->Stall (400000);
++      EfiBootManagerConnectAll ();
++    }
++  }
++
++  EfiBootManagerRefreshAllBootOption ();
++
++  //
++  // Active BOOT_ON_FLASH_UPDATE mode means that at least one capsule has been
++  // discovered by a bootloader and passed for further processing into EDK which
++  // created EFI_HOB_TYPE_UEFI_CAPSULE HOB(s).
++  //
++  // Process update capsules that weren't processed on the first call to
++  // ProcessCapsules() in PlatformBootManagerBeforeConsole().
++  //
++  if (GetBootModeHob () == BOOT_ON_FLASH_UPDATE) {
++    // TODO: when enabling capsule support for laptops, add a battery check here
++    Status = ProcessCapsules ();
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "%a(): ProcessCapsule() failed with: %r\n", __func__, Status));
++    }
++
++    //
++    // Reset the system to disable SMI handler in order to exclude the
++    // possibility of it being used outside of the firmware.
++    //
++    // In practice, this will rarely execute because even the first
++    // ProcessCapsules() invocation might do a reset if all capsules were
++    // processed and at least one of them needed a reset.  This is just to catch
++    // a case when this doesn't happen which is possible on error.
++    //
++    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++  }
++
++  //
++  // Process TPM PPI request
++  //
++  Status=TcgPhysicalPresenceLibProcessRequest (); // Check for TPM1.2 First
++  if (EFI_ERROR (Status)) {
++	  Tcg2PhysicalPresenceLibProcessRequest (NULL); //Check for TPM2.0
++  }
++
++  //
++  // Register UEFI Shell
++  //
++  PlatformRegisterFvBootOption (&gUefiShellFileGuid, L"UEFI Shell", LOAD_OPTION_ACTIVE);
++
++  //
++  // Register iPXE if the binary is present in the firmware volume.
++  //
++  if ((PcdGetPtr (PcdiPXEFile) != NULL) && (PcdGetPtr (PcdiPXEOptionName) != NULL)) {
++    PlatformRegisterFvBootOption (
++      (EFI_GUID *)PcdGetPtr (PcdiPXEFile),
++      (CHAR16 *)PcdGetPtr (PcdiPXEOptionName),
++      LOAD_OPTION_ACTIVE
++      );
++  }
++
++  if (FixedPcdGetBool (PcdBootManagerEscape)) {
++    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
++      Print (
++        L"\n"
++        L"    Esc              to enter Setup Option Menu.\n"
++        L"    ENTER            to boot directly.\n"
++        L"\n"
++        );
++    } else {
++      BootLogoUpdateProgress (
++        White,
++        Black,
++        L"Press ESC for Boot Options/Settings",
++        White,
++        0,
++        0
++        );
++    }
++  } else {
++    if (FixedPcdGetBool (PcdSerialTerminalPrintEnabled)) {
++      Print (
++        L"\n"
++        L"    F2 or Down      to enter Setup Option Menu.\n"
++        L"    ENTER           to boot directly.\n"
++        L"\n"
++        );
++    } else {
++      BootLogoUpdateProgress (
++        White,
++        Black,
++        L"Press F2 or Down for Boot Options/Settings",
++        White,
++        0,
++        0
++        );
++    }
++  }
++
++  // invoke SMM handler to put BYT eMMC/SD devices into ACPI mode for OS
++  IoWrite8(0xb2, 0xcd);
++}
++
++/**
++  This function is called each second during the boot manager waits the timeout.
++
++  @param TimeoutRemain  The remaining timeout.
++**/
++VOID
++EFIAPI
++PlatformBootManagerWaitCallback (
++  UINT16  TimeoutRemain
++  )
++{
++  if (TimeoutRemain == 0) {
++    BootLogoClearProgress ();
++    PlatformUnregisterBootManagerEntryNotifyCallback ();
++  }
++
++  return;
++}
++
++/**
++  The function is called when no boot option could be launched,
++  including platform recovery options and options pointing to applications
++  built into firmware volumes.
++
++  If this function returns, BDS attempts to enter an infinite loop.
++**/
++VOID
++EFIAPI
++PlatformBootManagerUnableToBoot (
++  VOID
++  )
++{
++  return;
++}
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+index dc2d5e69d6..4dd2d841b4 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformBootManagerLib.inf
+@@ -65,7 +65,8 @@
+   gEfiDxeSmmReadyToLockProtocolGuid
+   gEfiSmmAccess2ProtocolGuid
+   gEfiSerialIoProtocolGuid
+-  gEfiPciRootBridgeIoProtocolGuid
++  gEfiPciRootBridgeIoProtocolGuid
++  gEfiUsbIoProtocolGuid
+ 
+ [Pcd]
+   gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut
+diff --git a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
+index e92d12e991..ccb8fe64a8 100644
+--- a/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
++++ b/UefiPayloadPkg/Library/PlatformBootManagerLib/PlatformConsole.c
+@@ -297,10 +297,14 @@ DetectAndPreparePlatformPciDevicePath (
+   IN EFI_HANDLE  Handle,
+   IN VOID        *Instance
+   )
+-{
+-  EFI_STATUS           Status;
+-  EFI_PCI_IO_PROTOCOL  *PciIo;
+-  PCI_TYPE00           Pci;
++{
++  EFI_STATUS           Status;
++  EFI_PCI_IO_PROTOCOL  *PciIo;
++  PCI_TYPE00           Pci;
++  UINTN                Segment;
++  UINTN                Bus;
++  UINTN                Device;
++  UINTN                Function;
+ 
+   PciIo = (EFI_PCI_IO_PROTOCOL *)Instance;
+ 
+@@ -349,14 +353,42 @@ DetectAndPreparePlatformPciDevicePath (
+   //
+   // Enable all display devices
+   //
+-  if (IS_PCI_DISPLAY (&Pci)) {
+-    //
+-    // Add them to ConOut.
+-    //
+-    DEBUG ((DEBUG_INFO, "Found PCI Display device\n"));
+-    EfiBootManagerConnectVideoController (Handle);
+-    return EFI_SUCCESS;
+-  }
++  if (IS_PCI_DISPLAY (&Pci)) {
++    //
++    // Add them to ConOut.
++    //
++    Status = PciIo->GetLocation (
++                      PciIo,
++                      &Segment,
++                      &Bus,
++                      &Device,
++                      &Function
++                      );
++    if (EFI_ERROR (Status)) {
++      DEBUG ((DEBUG_ERROR, "iMac12,2 GPU-DIAG: display location unavailable: %r\n", Status));
++    } else {
++      DEBUG ((
++        DEBUG_INFO,
++        "iMac12,2 GPU-DIAG: %04x:%02x:%02x.%x vid=%04x did=%04x "
++        "class=%02x%02x%02x rev=%02x option-rom=%p size=0x%Lx\n",
++        Segment,
++        Bus,
++        Device,
++        Function,
++        Pci.Hdr.VendorId,
++        Pci.Hdr.DeviceId,
++        Pci.Hdr.ClassCode[2],
++        Pci.Hdr.ClassCode[1],
++        Pci.Hdr.ClassCode[0],
++        Pci.Hdr.RevisionID,
++        PciIo->RomImage,
++        (UINT64)PciIo->RomSize
++        ));
++    }
++
++    EfiBootManagerConnectVideoController (Handle);
++    return EFI_SUCCESS;
++  }
+ 
+   return Status;
+ }
