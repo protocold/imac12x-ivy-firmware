@@ -42,17 +42,20 @@ data. Do not share it.
 Recommended starting points:
 
 - **820-2828, open/maintainable firmware:** use the 820-2828 coreboot
-  production-clean ME7 full-chip image. It was externally flashed and validated
-  on the Ivy i5-3450 bench board with a Linux cold boot and power-button S3
-  resume, with no diagnostic instrumentation compiled in.
-- **820-3126:** use the 820-3126 coreboot production-clean ME7 full-chip image.
-  It was validated on the real 820-3126 machine with its installed Sandy
-  i7-2600S: Linux boot and S3 passed, and macOS 10.13.6 through OpenCore
-  completed a same-session S3 resume. No Ivy CPU has been physically tested in
-  that machine, but Ivy is expected to work because the 820-3126 port shares
-  the same coreboot codebase and native memory-init path as the proven 820-2828
-  port, with board-specific variant handling. Treat that as informed
-  expectation, not proof, until someone tests it.
+  resume-fix ME7 full-chip image. Its coreboot content was externally flashed
+  and validated on the Ivy i5-3450 bench board in a cardless configuration:
+  two Linux cold boots in 56/57 seconds and 4/4 Linux S3 resumes with no extra
+  GPU reset. It has no diagnostic instrumentation compiled in.
+- **820-3126:** use the 820-3126 coreboot resume-fix ME7 full-chip image. The
+  matching diagnostics-on validation twin passed 6/6 Linux S3 cycles and 6/6
+  macOS unattended wake tests on the real machine with its installed Sandy
+  i7-2600S. The shipped image compiles the same functional source with
+  diagnostics off, but those exact diagnostics-off bytes have not yet been
+  flashed. No Ivy CPU has been physically tested in that machine, but Ivy is
+  expected to work because the 820-3126 port shares the same coreboot codebase
+  and native memory-init path as the proven 820-2828 port, with board-specific
+  variant handling. Treat that as informed expectation, not proof, until
+  someone tests it.
 - **820-2828, closest-to-stock Apple behavior:** first choose a memory-init
   branch (Apple 2012 or ASUS 4102), then choose the GPU/wake variant. Use
   `r28` or `r29A` for AMD GCN1-3 MXM cards (sleep fix) that need wake-reset and
@@ -83,8 +86,8 @@ You can also send support directly to my PayPal email:
 
 | Image | Board | Lineage | Intended use / status |
 |---|---|---|---|
-| [`coreboot-imac12_2-820-2828-prodclean-me7-2026-12-25.fullchip.bin`](firmware/coreboot-imac12_2-820-2828-prodclean-me7-2026-12-25.fullchip.bin) | 820-2828 | coreboot 26.09 production port | **Validated production-clean ME7 image.** External flash verified; cold boot to DietPi in about 60 seconds and Linux S3 power-button resume in about 10 seconds on the Ivy i5-3450 bench board. The exact final-image validation was cardless and Linux-focused. Windows untested; macOS not validated on this final 820-2828 image. |
-| [`coreboot-imac12_1-820-3126-prodclean-me7-2026-12-25.fullchip.bin`](firmware/coreboot-imac12_1-820-3126-prodclean-me7-2026-12-25.fullchip.bin) | 820-3126 | coreboot 26.09 production port | **Validated production-clean ME7 image.** BIOS-region flash verified on the real 820-3126; cold boot to DietPi in about 90 seconds, Linux S3 pass, and macOS 10.13.6/OpenCore same-session S3 resume pass on the installed Sandy i7-2600S. No Ivy CPU test on this board, though Ivy is expected but unproven because the two boards share the same coreboot codebase and native memory-init path. Windows untested. |
+| [`coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin`](firmware/coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin) | 820-2828 | coreboot 26.09 production port | **Resume-fix ME7 image, diagnostics off.** Its COREBOOT content was externally flash-validated on the Ivy i5-3450 bench board, cardless/Linux-focused: two cold boots to DietPi in 56/57 seconds and 4/4 Linux S3 resumes with no extra GPU reset. The release-composed full-chip bytes were not separately power-tested. Windows untested; macOS not validated on this image. |
+| [`coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin`](firmware/coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin) | 820-3126 | coreboot 26.09 production port | **Resume-fix ME7 image, diagnostics off.** The matching diagnostics-on validation twin passed 6/6 Linux S3 cycles and 6/6 macOS unattended wake tests on the real 820-3126 with its installed Sandy i7-2600S. The exact shipped diagnostics-off bytes have not yet been flashed. No Ivy CPU test on this board, though Ivy is expected but unproven because the two boards share the same coreboot codebase and native memory-init path. Windows untested. |
 | [`apple-efi-imac12_2-r27-asus4102-nvidia-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r27-asus4102-nvidia-goponly.sanitized.bin) | 820-2828 | Apple EFI + ASUS 4102 MRC | **NVIDIA / no-wake-reset variant.** Intended for NVIDIA MXM cards or other GPUs that survive stock sleep/wake. Requires personalization. |
 | [`apple-efi-imac12_2-r28-asus4102-amd-gcn-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r28-asus4102-amd-gcn-goponly.sanitized.bin) | 820-2828 | Apple EFI + ASUS 4102 MRC | **AMD-GCN / wake-reset variant.** Intended for AMD GCN1-3 MXM cards that need the once-per-wake platform reset and Thunderbolt-rail handling. Requires personalization. |
 | [`apple-efi-imac12_2-r29a-apple2012-amd-gcn-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r29a-apple2012-amd-gcn-goponly.sanitized.bin) | 820-2828 | Apple EFI + Apple 2012 MemoryInit | **AMD-GCN / wake-reset variant.** Apple 2012 memory init on the r28-style wake-reset/Thunderbolt-rail base. Requires personalization. |
@@ -194,27 +197,40 @@ Use them only on the exact board model named in the filename:
 - `820-2828` for the 27-inch iMac12,2 board
 - `820-3126` for the 21.5-inch iMac12,1 board
 
-Both images are production-clean ME7 builds with USB debug and the former
-S3/boot diagnostic instrumentation compiled out. They retain the functional
-hardware workarounds: RTC-well CMOS scrub, GPU strap self-heal, Light Ridge
-Thunderbolt power-on, Apple-compatible sleep preparation, DRAM-reset-gate
-handling, wake-status preservation, and PEG link programming.
+Both images are ME7 resume-fix builds with USB debug and the former S3/boot
+diagnostic instrumentation compiled out. They retain the functional hardware
+workarounds: RTC-well CMOS scrub, GPU strap self-heal, Light Ridge Thunderbolt
+power-on, Apple-compatible sleep preparation, DRAM-reset-gate handling,
+wake-status preservation, and PEG link programming.
+
+The 2026-12-26 coreboot update fixes two S3-resume defects found after the
+first release: a fitted GPU that did not answer during resume could be mistaken
+for an empty slot and skip the needed platform reset, and an old diagnostic
+hook could overwrite or stall the OS wake vector. The update also remembers
+whether an MXM card was fitted, so an empty slot does not pay the same reset
+cost as a real card.
 
 Validation status is exact-image specific:
 
-- **820-2828:** validated on the Ivy i5-3450 bench board. External flash
-  verified; cold boot to DietPi in about 60 seconds; Linux S3 power-button
-  resume in about 10 seconds. The exact final-image validation was cardless and
-  Linux-focused. Earlier production-lineage validation also covered Venus XT
-  carded boot, but do not treat that as a new GPU-compatibility promise.
-- **820-3126:** validated on the real 820-3126 machine with its installed
-  Sandy i7-2600S. BIOS-region flash verified; cold boot to DietPi in about 90
-  seconds; Linux S3 passed; macOS 10.13.6 through OpenCore completed a
-  same-session S3 resume after the expected DarkWake/FullWake sequence. No Ivy
-  CPU has been physically tested in this machine, but Ivy is expected to work
-  because the 820-3126 port shares the same coreboot codebase and native
-  memory-init path as the proven 820-2828 port. Treat that as expectation, not
-  proof, until tested.
+- **820-2828:** the validated live test image shared the same COREBOOT content
+  as this release image. It was externally flashed and verified on the Ivy
+  i5-3450 bench board in a cardless configuration; two power-ons reached
+  DietPi in 56 and 57 seconds, and 4/4 Linux S3 cycles resumed with no extra
+  GPU reset or USB root-hub power loss. The release-composed full-chip bytes
+  were not separately power-tested. Earlier production-lineage validation also
+  covered Venus XT carded boot, but do not treat that as a new
+  GPU-compatibility promise.
+- **820-3126:** the matching diagnostics-on validation twin was internally
+  flashed and verified on the real 820-3126 with its installed Sandy i7-2600S
+  and AMD Venus XTX. The final card-marker build passed 6/6 Linux S3 cycles
+  and 6/6 macOS unattended wake tests; the preceding resume-fix build passed
+  12/12 Linux S3 cycles and 40/40 macOS RTC wakes. The shipped image compiles
+  the same functional source with diagnostics off, but these exact
+  diagnostics-off full-chip bytes have not yet been flashed. No Ivy CPU has
+  been physically tested in this machine, but Ivy is expected to work because
+  the 820-3126 port shares the same coreboot codebase and native memory-init
+  path as the proven 820-2828 port. Treat that as expectation, not proof,
+  until tested.
 
 Windows on coreboot has not been tested on either board; testers are needed.
 Linux is the proven direct-boot path, and macOS requires OpenCore in the boot
@@ -297,8 +313,12 @@ The verifier checks that:
 
 During preparation, every Apple template was round-trip tested: personalizing
 it with the original machine image reproduced the corresponding validated
-pre-sanitization image byte-for-byte. The two coreboot release images are the
-original full-chip images byte-for-byte, not personalized reconstructions.
+pre-sanitization image byte-for-byte. The two coreboot release images are
+deterministic release compositions: clean static bytes through the MRC-cache
+region plus bytes from `0x610000` onward (the FMAP block and new COREBOOT
+area). Their exact composition and validation-twin
+relationship are documented in
+[`coreboot-patches/README.md`](coreboot-patches/README.md).
 
 ## Flashing and recovery
 

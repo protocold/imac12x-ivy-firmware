@@ -263,7 +263,7 @@ The Apple EFI patch architecture is expected to be portable to a user's own
 coreboot. No validated 820-3126 Apple image or one-click patcher is included in
 this release; it remains future/experimental work.
 
-## Production hardening: the last coreboot regressions
+## Production hardening before release
 
 Turning the coreboot port into production images exposed a final set of problems
 that normal Linux boot testing had not caught.
@@ -304,23 +304,58 @@ recording while keeping the functional hardware workarounds: CMOS scrub, GPU
 strap healing, Thunderbolt power sequencing, sleep preparation, DRAM-reset-gate
 handling, wake-status preservation, and PEG link programming.
 
-The resulting production-clean images are the ones in this release. The 820-2828
-image was externally flashed and validated on the Ivy bench with Linux cold boot
-and S3 resume. The 820-3126 image was validated on the real machine with Linux
-boot, Linux S3, and macOS 10.13.6 same-session S3 resume through OpenCore. Those
-are much stronger claims than the first nodebug experiment, but they are still
-exact-board, exact-configuration claims rather than universal compatibility
-promises.
+The resulting production-clean images were the ones in the first public release.
+The 820-2828 image was externally flashed and validated on the Ivy bench with
+Linux cold boot and S3 resume. The 820-3126 image was validated on the real
+machine with Linux boot, Linux S3, and macOS 10.13.6 same-session S3 resume
+through OpenCore. Those were much stronger claims than the first nodebug
+experiment, but they were still exact-board, exact-configuration claims rather
+than universal compatibility promises.
+
+## Post-release resume fixes
+
+The first public coreboot images were not the end of the hardware story. The
+real 820-3126 later hung once during unattended macOS S3 maintenance. The hang
+point was not captured, so there was no honest single root cause, but comparing
+the production branch with the earlier December build exposed two real resume
+defects. A fitted GPU that failed to answer during resume could be mistaken for
+an empty slot and skip the platform reset it needed. Separately, an old
+diagnostic hook could overwrite the OS wake vector or stall resume for tens of
+seconds when certain CMOS markers were present.
+
+The fix removed that wake-vector/stall hook and made GPU recovery depend on
+whether an MXM card was known to be fitted. The firmware now remembers that in
+CMOS: a known-empty slot avoids needless recovery resets, while a known-fitted
+card that does not answer still receives the bounded retry sequence. On the
+820-3126, the diagnostics-on validation build passed repeated Linux S3 cycles
+and macOS unattended wake tests. On the cardless 820-2828 bench, the
+diagnostics-off build reached Linux quickly on repeated power-ons and resumed
+without the extra GPU reset or USB root-hub power loss.
+
+The updated release ships the same functional source with diagnostics compiled
+out on both boards. The 820-2828 COREBOOT content was directly flash-validated;
+the exact diagnostics-off 820-3126 full-chip bytes are still awaiting their own
+flash validation, even though their diagnostics-on validation twin passed. That
+distinction is deliberate: the project has already been burned by assuming that
+“almost the same firmware” is the same firmware.
+
+One adjacent investigation also turned out not to be firmware. Slow or dead
+macOS mouse/keyboard input after wake was traced to kext authentication waiting
+on expired Apple certificate-revocation downloads, not to the resume fix. That
+matters because USB re-enumeration after wake can expose operating-system
+problems that look like firmware regressions.
 
 ## What “done” means
 
 The project ended with two working families rather than one universal winner.
 
 coreboot is the cleaner engineering artifact. It has source, repeatable build
-inputs, board-specific recovery logic, and validated production-clean images for
-both boards. The production release disables USB debug and the former diagnostic
+inputs, board-specific recovery logic, and production-configuration images for
+both boards. The current release disables USB debug and the former diagnostic
 instrumentation, uses healthy ME7 regions, keeps factory CPU turbo state, and
-retains the functional hardware workarounds. coreboot is the path to choose when
+retains the functional hardware workarounds. Its validation status remains
+exact-image specific, especially on 820-3126 where the diagnostics-off bytes
+still need their own flash test. coreboot is the path to choose when
 maintainability, transparency, or macOS-on-coreboot experimentation matters.
 
 The patched Apple EFI images are remarkable in a different way. They preserve

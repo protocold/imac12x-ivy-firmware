@@ -1,5 +1,128 @@
+diff --git a/Documentation/mainboard/apple/imac12_1-820-3126-s3.md b/Documentation/mainboard/apple/imac12_1-820-3126-s3.md
+new file mode 100644
+index 00000000000..affa61fe33d
+--- /dev/null
++++ b/Documentation/mainboard/apple/imac12_1-820-3126-s3.md
+@@ -0,0 +1,117 @@
++# iMac12,1 (820-3126): MXM reset and S3 USB recovery
++
++Scope: Sandy Bridge, AMD Venus XTX `1002:6820` rev 83, subsystem `103c:810a`.
++Do not extrapolate from the cardless Ivy Bridge bench.
++
++## What the December 2026 tests established
++
++* With `IMAC_GPU_STRAP_HEAL_S3` enabled, a bad GPU subsystem ID triggers
++  `gpu_s3_resume_heal()` before raminit. GPIO28 protects DRAM, not USB.
++  The CF9 system reset asserts PLTRST#. The GPU recovered its 256 MiB
++  aperture, but Linux reported both USB root hubs lost power or were reset.
++* With S3 healing off, Linux resumed without those USB resets. Live PCI
++  subsystem ID was zero and the aperture was 128 MiB. Linux's cached
++  subsystem ID still reported `810a`; do not use it to judge recovery.
++* A PEG secondary bus reset did not recover the card. The 3126 remove/rescan
++  run had missing-device warnings and a Radeon audio bind fault. Do not
++  repeat that test on a live desktop. A separate trace of the same GPU ID
++  showed config space disappear during bus reset and return with subsystem
++  ID still zero. Link recovery alone is not strap recovery.
++* The macOS USB registry showed new mouse, keyboard and storage instances
++  after both direct and maintenance wakes. This does not identify the
++  physical wake source or prove that every missed input is a reset.
++
++### 3126 macOS comparison, 2026-12-25 (HKT)
++
++The two-second observer sampled the USB tree and the product names under
++`IOHIDEventService` separately. At 22:22:02 all three USB devices vanished.
++The mouse and drive returned by 22:22:05 and the keyboard by 22:22:07,
++but neither input product appeared in the HID sample through 22:22:54.
++macOS logged DarkWake at 22:22:05 and Maintenance Sleep at 22:22:50.
++On the next wake (physical button), both input products were back in HID
++at 22:23:16, display on at 22:23:17, FullWake at 22:23:19. The boot UUID
++did not change. Compare with the successful 22:07 wake: both HID products
++were already present by 22:07:05. USB enumeration alone is not a pass.
++
++## Board constraints
++
++K60 820-3126-A schematic sheets 9, 27 and 75 and the board netlist:
++`PLT_RESET_L` feeds U2880 with the other input tied to `PP3V3_S0`.
++Its shared `PLT_RST_BUF_L` output feeds R2890 (33 ohms), then
++`PEG_RESET_L` to J8400. No independent GPIO drives that branch.
++GPIO70 as a reset-pass marker in Apple F000 r20 was unrelated to physically
++gating this line. Coreboot uses CMOS byte `0x57` for its S3 retry count.
++
++## GPU retry rules
++
++The MXM card is removable on both boards, so `gpuretry.c` does not go by
++board. CMOS `0x56` remembers whether a card was seen (`0xa5` yes, `0x5a`
++no) and is kept across resets and power-off.
++
++| | Bad straps | Known card, no answer | Slot known empty |
++|---|---|---|---|
++| Power-on | 4 resets | 4 resets | 1 reset |
++| S3 resume | 2 resets | 2 resets | none |
++
++An unknown marker gets one reset at power-on and two on resume. On the
++3126, one power-on and six Linux S3 cycles passed with the marker set and
++the usual single bad-strap reset. On a 2828 with an empty slot, two
++power-ons recorded `0x5a` and reached Linux in 57 s, and four S3 cycles
++resumed with no reset (no USB root hub power loss). A fitted card that
++does not answer is only simulated.
++
++## GPU power-state experiment (failed, removed)
++
++The card reports `FLReset-` and `NoSoftRst-` (PM capability at `0x50`).
++A test build tried a D3hot-to-D0 transition on the first bad-strap S3 pass,
++before the CF9 fallback. In two Linux S3 cycles on 2026-12-25 the CMOS
++record showed the attempt (`0x20`) and the platform reset (`0x10`) but not
++a verified recovery (`0x40`). The PMCSR readbacks were lost across CF9, so
++whether the card reached D3hot is unknown. The code was removed.
++
++## S3 hang, 2026-12-25 and 2026-12-26
++
++The machine stopped responding in S3 once on the test build and once on
++production `7e9d5f0421b`. On production, macOS logged maintenance wakes
++every two hours, the last sleep at 08:55:31, and nothing at the next wake
++due about 10:55. No macOS panic report. The hang point was not captured.
++
++Comparing production with the December build (`b17f89c7c8b`) found two
++defects in the resume path, both fixed. Neither is proven to be the cause:
++
++* An endpoint that did not answer on resume was treated as "no GPU fitted"
++  and skipped the platform reset. December reset in that case.
++* A debug hook in `bs_os_resume()` overwrote the OS wake vector with
++  `cli; jmp $` when CMOS `0x70` held `0x5a`, or stalled 80 s on `0x5b`/`0x5c`.
++
++With both fixed and `IMAC_DIAGNOSTICS=y`, 12 Linux and 40 macOS RTC wakes
++(sleeps of 30 s to 5 min) passed in one session each. The GPU answered on
++every Linux pass, so the no-answer path was not exercised. Overnight
++testing with two-hour sleeps is pending.
++
++After a hang, boot Linux first and read `sudo cbmem -1`: a diagnostics
++build prints the CMOS pre-scrub dump on that boot only, then clears it.
++
++## macOS 10.13: input dead after wake (not firmware), 2026-12-26
++
++Every resume resets USB, so macOS must re-attach the HID drivers. When
++kextd is authenticating kexts at that moment, the attach waits for it. Each
++check asks for revocation, and the Apple Code Signing CA chain expired on
++2026-10-24: `codesigning.crl` (nextUpdate 2026-10-31) and `root.crl`
++(2025-07-23) are stale, so ocspd downloads both again for every trust
++evaluation. Six `kextutil -n -t` checks took 43 to 105 s.
++
++Of 64 wakes, 10 attached HID after 19 s or more, or never before the 45 s
++DarkWake ended; kextd was busy in all 10, and in 4 of the 54 fast ones.
++A wake where HID never attaches goes back to sleep with the mouse not
++armed for wake. The power button still works.
++
++Tried without effect: a fresh `/var/db/crls/crlcache2.db`, and
++`CRLStyle=None` in `com.apple.security.revocation` (reverted).
++Works: `launchctl bootout` plus `launchctl disable system/com.apple.ocspd`.
++The same six checks take 3.5 s with no downloads, and all still pass.
++This turns off CRL fetching and the legacy CSSM OCSP path for the whole
++Mac. Undo with `sudo launchctl enable system/com.apple.ocspd` and a reboot.
++The setting survived a reboot. Six RTC wakes at the login window, with no
++user activity asserted, attached HID within 3 s each. Not yet confirmed
++on a real mouse wake or overnight.
 diff --git a/src/arch/x86/acpi_s3.c b/src/arch/x86/acpi_s3.c
-index d65a079829d..d14345d881a 100644
+index d65a079829d..5895806b39b 100644
 --- a/src/arch/x86/acpi_s3.c
 +++ b/src/arch/x86/acpi_s3.c
 @@ -4,6 +4,7 @@
@@ -14,7 +137,7 @@ index d65a079829d..d14345d881a 100644
  extern unsigned char __wakeup;
  extern unsigned int __wakeup_size;
  
-+#define S3W_MARK(v) do { outb(0x7b, 0x70); outb((v), 0x71); } while (0)
++#define S3W_MARK(v) do { if (CONFIG(IMAC_DIAGNOSTICS)) { outb(0x7b, 0x70); outb((v), 0x71); } } while (0)
 +
  void __noreturn acpi_resume(void *wake_vec)
  {
@@ -81,39 +204,45 @@ index d3d3dac4c44..53bf8501898 100644
  	prog_run(&prog);
  }
 diff --git a/src/arch/x86/wakeup.S b/src/arch/x86/wakeup.S
-index 1afc3117355..25dd098ff90 100644
+index 1afc3117355..b1ff7fbca53 100644
 --- a/src/arch/x86/wakeup.S
 +++ b/src/arch/x86/wakeup.S
-@@ -16,6 +16,10 @@
+@@ -16,6 +16,12 @@
  
  	.globl __wakeup
  __wakeup:
++#if CONFIG(IMAC_DIAGNOSTICS)
 +	mov	$0x7b, %al
 +	out	%al, $0x70
 +	mov	$0xB4, %al
 +	out	%al, $0x71
++#endif
  #if ENV_X86_64
  	/* When called in x86_64 mode, the resume vector is in %rdi
  	 * instead of the stack, save it in 4(%rsp) for the 32-bit code.
-@@ -85,6 +89,10 @@ __wakeup:
+@@ -85,6 +91,12 @@ __wakeup:
  	/* Now really going into real mode */
  	ljmp	$0, $RELOCATED(1f)
  1:
++#if CONFIG(IMAC_DIAGNOSTICS)
 +	mov	$0x7b, %al
 +	out	%al, $0x70
 +	mov	$0xC0, %al
 +	out	%al, $0x71
++#endif
  	movw	$0x0, %ax
  	movw	%ax, %ds
  	movw	%ax, %es
-@@ -92,6 +100,10 @@ __wakeup:
+@@ -92,6 +104,12 @@ __wakeup:
  	movw	%ax, %fs
  	movw	%ax, %gs
  
++#if CONFIG(IMAC_DIAGNOSTICS)
 +	mov	$0x7b, %al
 +	out	%al, $0x70
 +	mov	$0xC1, %al
 +	out	%al, $0x71
++#endif
  	/* This is a FAR JMP to the OS waking vector. The C code changed
  	 * the address to be correct.
  	 */
@@ -474,20 +603,18 @@ index 2afa813bb24..934b62460a4 100644
  	struct device *from);
  
 diff --git a/src/lib/hardwaremain.c b/src/lib/hardwaremain.c
-index 7e5d848af90..5c8b54ba3dd 100644
+index 7e5d848af90..bcd7c676555 100644
 --- a/src/lib/hardwaremain.c
 +++ b/src/lib/hardwaremain.c
-@@ -16,6 +16,9 @@
+@@ -16,6 +16,7 @@
  #include <commonlib/helpers.h>
  #include <console/console.h>
  #include <delay.h>
 +#include <arch/io.h>
-+#include <string.h>
-+#include <southbridge/intel/bd82x6x/pch.h>
  #include <device/device.h>
  #include <device/pci.h>
  #include <program_loading.h>
-@@ -157,6 +160,13 @@ static boot_state_t bs_os_resume_check(void *arg)
+@@ -157,6 +158,13 @@ static boot_state_t bs_os_resume_check(void *arg)
  		wake_vector = acpi_find_wakeup_vector();
  
  	if (wake_vector != NULL) {
@@ -501,54 +628,14 @@ index 7e5d848af90..5c8b54ba3dd 100644
  		boot_states[BS_OS_RESUME].arg = wake_vector;
  		return BS_OS_RESUME;
  	}
-@@ -166,8 +176,51 @@ static boot_state_t bs_os_resume_check(void *arg)
+@@ -166,8 +174,11 @@ static boot_state_t bs_os_resume_check(void *arg)
  	return BS_WRITE_TABLES;
  }
  
-+#define S3W_MARK(idx, v) do { outb((idx), 0x70); outb((v), 0x71); } while (0)
++#define S3W_MARK(idx, v) do { if (CONFIG(IMAC_DIAGNOSTICS)) { outb((idx), 0x70); outb((v), 0x71); } } while (0)
 +
  static boot_state_t bs_os_resume(void *wake_vector)
  {
-+	u8 flag;
-+	S3W_MARK(0x7c, 0xD0);
-+	outb(0x70, 0x70);
-+	flag = inb(0x71);
-+	if (flag == 0x5a) {
-+		/* real-mode IVT: NMI(vec2)->0x7C00, all else->0x7C40 handlers */
-+		static const u8 nmi_h[] = {
-+			0xB0,0x7B,0xE6,0x70, 0xB0,0xE7,0xE6,0x71, 0xCF };
-+		static const u8 oth_h[] = {
-+			0xB0,0x7B,0xE6,0x70, 0xB0,0xE8,0xE6,0x71, 0xCF };
-+		memcpy((void *)0x7C00, nmi_h, sizeof(nmi_h));
-+		memcpy((void *)0x7C40, oth_h, sizeof(oth_h));
-+		for (int i = 0; i < 256; i++)
-+			*(volatile u32 *)(i * 4) = (i == 2) ? 0x7C00 : 0x7C40;
-+		*(volatile u32 *)wake_vector = 0x00FEEBFA; /* cli; jmp $ */
-+		S3W_MARK(0x71, flag); /* flag readback marker */
-+	}
-+	if (flag == 0x5b || flag == 0x5c) {
-+		/* hold: don't jump; poll MXM_GOOD (GPIO35), PM1_STS, GPE0_STS
-+		 * while waiting for the external ~19s kill. Telemetry -> CMOS. */
-+		const u16 gpiob = pci_s_read_config16(PCH_LPC_DEV, 0x48) & 0xfffc;
-+		const u16 pmb = pci_s_read_config16(PCH_LPC_DEV, 0x40) & 0xff80;
-+		if (flag == 0x5c) {
-+			/* drive MXM_GOOD (GPIO35) high: GP_IO_SEL2 out, LVL2 hi */
-+			outl(inl(gpiob + 0x34) & ~(1 << 3), gpiob + 0x34);
-+			outl(inl(gpiob + 0x38) | (1 << 3), gpiob + 0x38);
-+		}
-+		u8 seen = 0;
-+		for (int t = 0; t < 80; t++) {
-+			seen |= inb(gpiob + 0x38); /* GP_LVL2[7:0] = GPIO32-39 */
-+			S3W_MARK(0x6f, seen);
-+			S3W_MARK(0x72, inb(pmb + 0x00));	 /* PM1_STS lo */
-+			S3W_MARK(0x73, inb(pmb + 0x20));	 /* GPE0_STS[0] */
-+			S3W_MARK(0x74, t);		 /* seconds alive */
-+			S3W_MARK(0x75, inb(pmb + 0x21));	 /* GPE0_STS[1] */
-+			mdelay(500);
-+			mdelay(500);
-+		}
-+	}
-+	mdelay(500);
 +	S3W_MARK(0x7c, 0xD1);
  	if (CONFIG(HAVE_ACPI_RESUME)) {
  		arch_bootstate_coreboot_exit();
@@ -960,10 +1047,10 @@ index 00000000000..7d13c55b087
 +}
 diff --git a/src/mainboard/apple/imac12_2/early_init.c b/src/mainboard/apple/imac12_2/early_init.c
 new file mode 100644
-index 00000000000..d9727a150df
+index 00000000000..c3c3aec65fa
 --- /dev/null
 +++ b/src/mainboard/apple/imac12_2/early_init.c
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,259 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +
@@ -1097,6 +1184,7 @@ index 00000000000..d9727a150df
 + * battery pull) and then zero every byte coreboot does not own. Bytes kept:
 + *   0x00-0x0d  RTC hardware registers (not RAM)
 + *   0x50, 0x57 gpuretry strap-heal counters, consumed across CF9 resets
++ *   0x56       gpuretry "MXM card fitted" marker, kept across power-off
 + *   0x90-0xbf gpuprobe tables, rewritten fresh by the probe on every boot
 + * The gpuprobe tables (extended bank) and all diagnostic markers are
 + * re-written during each boot; the pre-scrub dump preserves the previous
@@ -1116,13 +1204,13 @@ index 00000000000..d9727a150df
 +
 +/*
 + * Zero every CMOS byte coreboot does not own. Kept: 0x50/0x57 (gpuretry
-+ * strap-heal counters, consumed across CF9 resets) and 0x90-0xbf
++ * strap-heal counters, consumed across CF9 resets), 0x56 (card marker) and 0x90-0xbf
 + * (gpuprobe tables when diagnostics are compiled in).
 + */
 +static void imac_cmos_scrub_bytes(void)
 +{
 +	for (u8 i = 0x0e; i < 0x80; i++) {
-+		if (i == 0x50 || i == 0x57)
++		if (i == 0x50 || i == 0x56 || i == 0x57)
 +			continue;
 +		imac_cmos_write(0x70, i, 0);
 +	}
@@ -1713,10 +1801,10 @@ index 00000000000..de4e736adce
 +#endif
 diff --git a/src/mainboard/apple/imac12_2/gpuretry.c b/src/mainboard/apple/imac12_2/gpuretry.c
 new file mode 100644
-index 00000000000..3038f1a3c9e
+index 00000000000..da08fdc159d
 --- /dev/null
 +++ b/src/mainboard/apple/imac12_2/gpuretry.c
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,214 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <arch/io.h>
@@ -1731,6 +1819,7 @@ index 00000000000..3038f1a3c9e
 +#include <northbridge/intel/sandybridge/sandybridge.h>
 +#include <types.h>
 +#include "imac_diag.h"
++#include "s3diag.h"
 +
 +/*
 + * Venus XTX strap self-heal.
@@ -1751,7 +1840,7 @@ index 00000000000..3038f1a3c9e
 + *
 + * Bounded by a CMOS counter so a card that never recovers cannot loop;
 + * after that the boot continues on the CBFS VBIOS / embedded GOP
-+ * fallbacks. Skipped on S3 resume.
++ * fallbacks. S3 uses its own recovery path and counter below.
 + */
 +
 +#define PEG_DEV			PCI_DEV(0, 1, 0)
@@ -1762,6 +1851,17 @@ index 00000000000..3038f1a3c9e
 +
 +#define CMOS_STRAP_TRIES	0x50	/* free byte; s3diag owns 0x72-0x7f */
 +#define STRAP_MAX_TRIES		4
++
++/*
++ * Whether an MXM card was seen, kept across resets and power-off. A card
++ * that does not answer looks the same as an empty slot, so this decides
++ * how hard to try: a known card gets the full retries, an empty slot one
++ * reset per power-on and none on S3 resume. Any other value is unknown
++ * and only ever costs extra resets.
++ */
++#define CMOS_GPU_FITTED		0x56
++#define GPU_FITTED		0xa5
++#define GPU_NOT_FITTED		0x5a
 +
 +enum strap_state { STRAP_GOOD, STRAP_BAD, STRAP_ABSENT };
 +
@@ -1791,11 +1891,14 @@ index 00000000000..3038f1a3c9e
 +	const u16 vid = vendor & 0xffff;
 +	if (!vendor || vendor == 0xffffffff ||
 +	    (vid != 0x1002 && vid != 0x10de)) {
-+		printk(BIOS_INFO, "PEG: no usable endpoint (vendev=%08x), no GPU fitted\n",
++		printk(BIOS_INFO, "PEG: no usable endpoint (vendev=%08x)\n",
 +		       vendor);
 +		imac_flag(IMAC_F_NO_ENDPOINT);
 +		return STRAP_ABSENT;
 +	}
++
++	if (imac_cmos_rd(CMOS_GPU_FITTED) != GPU_FITTED)
++		imac_cmos_wr(CMOS_GPU_FITTED, GPU_FITTED);
 +
 +	/* Subsys can lag behind the vendor ID on a slow endpoint; give it
 +	 * its own settle window before calling the straps bad. */
@@ -1836,20 +1939,30 @@ index 00000000000..3038f1a3c9e
 +	const u8 tries = imac_cmos_rd(CMOS_S3_STRAP_TRIES);
 +	const enum strap_state st = gpu_strap_state();
 +
-+	if (st != STRAP_BAD) {
++	/* The pre-reset console can be lost; report the retained retry count too. */
++	if (CONFIG(IMAC_DIAGNOSTICS)) {
++		printk(BIOS_NOTICE, "S3DIAG-USB GPU heal retries=%u\n", tries);
++		imac_log_usb_wake(tries ? "after-heal-reset" : "first-pass");
++	}
++
++	/* A fitted card that does not answer needs the reset as much as one
++	 * with bad straps. Only skip a slot that was empty at power-on. */
++	if (st == STRAP_GOOD ||
++	    (st == STRAP_ABSENT && imac_cmos_rd(CMOS_GPU_FITTED) == GPU_NOT_FITTED)) {
 +		if (tries)
 +			imac_cmos_wr(CMOS_S3_STRAP_TRIES, 0);
 +		return;
 +	}
 +	if (!CONFIG(IMAC_GPU_STRAP_HEAL_S3) || tries >= S3_STRAP_MAX_TRIES) {
-+		printk(BIOS_WARNING, "GPU strap bad on S3 resume, continuing\n");
++		printk(BIOS_WARNING, "GPU %s on S3 resume, continuing\n",
++		       st == STRAP_BAD ? "strap bad" : "not answering");
 +		if (tries)
 +			imac_cmos_wr(CMOS_S3_STRAP_TRIES, 0);
 +		return;
 +	}
 +
-+	printk(BIOS_WARNING, "GPU strap bad on S3 resume (try %u/%u): reset, DRAM held\n",
-+	       tries + 1, S3_STRAP_MAX_TRIES);
++	printk(BIOS_WARNING, "GPU %s on S3 resume (try %u/%u): reset, DRAM held\n",
++	       st == STRAP_BAD ? "strap bad" : "not answering", tries + 1, S3_STRAP_MAX_TRIES);
 +	imac_cmos_wr(CMOS_S3_STRAP_TRIES, tries + 1);
 +	imac_set(2, 0x80 | (tries + 1));
 +	imac_flag(IMAC_F_HEAL_RESET);
@@ -1879,23 +1992,28 @@ index 00000000000..3038f1a3c9e
 +
 +	const u8 tries = imac_cmos_rd(CMOS_STRAP_TRIES);
 +	const enum strap_state st = gpu_strap_state();
++	const char *const fault = st == STRAP_BAD ? "strap bad" : "not answering";
++	const u8 max_tries = st == STRAP_BAD || imac_cmos_rd(CMOS_GPU_FITTED) == GPU_FITTED ?
++			     STRAP_MAX_TRIES : 1;
 +
-+	if (st != STRAP_BAD) {
++	if (st == STRAP_GOOD) {
 +		if (tries)
 +			imac_cmos_wr(CMOS_STRAP_TRIES, 0);
 +		return;
 +	}
 +
-+	if (!CONFIG(IMAC_GPU_STRAP_HEAL) || tries >= STRAP_MAX_TRIES) {
-+		printk(BIOS_WARNING, "GPU strap bad, %s: continuing on the VBIOS fallbacks\n",
++	if (!CONFIG(IMAC_GPU_STRAP_HEAL) || tries >= max_tries) {
++		printk(BIOS_WARNING, "GPU %s, %s: continuing on the VBIOS fallbacks\n", fault,
 +		       CONFIG(IMAC_GPU_STRAP_HEAL) ? "resets exhausted" : "self-heal disabled");
++		if (st == STRAP_ABSENT)
++			imac_cmos_wr(CMOS_GPU_FITTED, GPU_NOT_FITTED);
 +		if (tries)
 +			imac_cmos_wr(CMOS_STRAP_TRIES, 0);
 +		return;
 +	}
 +
-+	printk(BIOS_WARNING, "GPU strap bad (try %u/%u): platform reset to re-latch\n",
-+	       tries + 1, STRAP_MAX_TRIES);
++	printk(BIOS_WARNING, "GPU %s (try %u/%u): platform reset to re-latch\n",
++	       fault, tries + 1, max_tries);
 +	imac_cmos_wr(CMOS_STRAP_TRIES, tries + 1);
 +	imac_set(2, tries + 1);
 +	imac_flag(IMAC_F_HEAL_RESET);
@@ -2058,10 +2176,10 @@ index 00000000000..f22f6d935ef
 +#endif
 diff --git a/src/mainboard/apple/imac12_2/mainboard.c b/src/mainboard/apple/imac12_2/mainboard.c
 new file mode 100644
-index 00000000000..ffeb6f48f99
+index 00000000000..0365d33521b
 --- /dev/null
 +++ b/src/mainboard/apple/imac12_2/mainboard.c
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,111 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <acpi/acpi.h>
@@ -2086,6 +2204,13 @@ index 00000000000..ffeb6f48f99
 +
 +BOOT_STATE_INIT_ENTRY(BS_PRE_DEVICE, BS_ON_ENTRY,
 +			      mainboard_s3diag_ramstage_entry, NULL);
++
++static void imac_usb_resume_diag(void *unused)
++{
++	imac_log_usb_wake("os-handoff");
++}
++
++BOOT_STATE_INIT_ENTRY(BS_OS_RESUME, BS_ON_ENTRY, imac_usb_resume_diag, NULL);
 +#endif
 +
 +#if CONFIG(IMAC_DIAGNOSTICS)
@@ -2309,10 +2434,10 @@ index 00000000000..e1888083567
 +BOOT_STATE_INIT_ENTRY(BS_POST_DEVICE, BS_ON_ENTRY, peg_gpu_apple_match, NULL);
 diff --git a/src/mainboard/apple/imac12_2/s3diag.c b/src/mainboard/apple/imac12_2/s3diag.c
 new file mode 100644
-index 00000000000..84a7c29d652
+index 00000000000..4add1f20c1f
 --- /dev/null
 +++ b/src/mainboard/apple/imac12_2/s3diag.c
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,162 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#include <arch/io.h>
@@ -2325,6 +2450,27 @@ index 00000000000..84a7c29d652
 +#include "s3diag.h"
 +
 +#define MCHBAR_OFF(reg) (CONFIG_FIXED_MCHBAR_MMIO_BASE + (reg))
++
++static u16 ehci_pmcsr(pci_devfn_t dev)
++{
++	const u16 cap = pci_s_find_capability(dev, PCI_CAP_ID_PM);
++
++	return cap ? pci_s_read_config16(dev, cap + PCI_PM_CTRL) : 0xffff;
++}
++
++void imac_log_usb_wake(const char *phase)
++{
++	const u16 base = pci_s_read_config16(PCH_LPC_DEV, PMBASE) & 0xff80;
++
++	if (!base || base == 0xff80)
++		return;
++
++	/* Sample without acknowledging any write-one-to-clear wake bits. */
++	printk(BIOS_NOTICE, "S3DIAG-USB %s: PM1_STS=%04x GPE0_STS=%08x GPE0_EN=%08x "
++	       "EHC1_PMCSR=%04x EHC2_PMCSR=%04x\n", phase,
++	       inw(base + PM1_STS), inl(base + GPE0_STS), inl(base + GPE0_EN),
++	       ehci_pmcsr(PCH_EHCI1_DEV), ehci_pmcsr(PCH_EHCI2_DEV));
++}
 +
 +/*
 + * All memory-controller and PCH registers that participate in DDR3
@@ -2456,10 +2602,10 @@ index 00000000000..84a7c29d652
 +}
 diff --git a/src/mainboard/apple/imac12_2/s3diag.h b/src/mainboard/apple/imac12_2/s3diag.h
 new file mode 100644
-index 00000000000..b0e295d5df0
+index 00000000000..1f09a673a33
 --- /dev/null
 +++ b/src/mainboard/apple/imac12_2/s3diag.h
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +
 +#ifndef MAINBOARD_APPLE_IMAC12_2_S3DIAG_H
@@ -2470,12 +2616,14 @@ index 00000000000..b0e295d5df0
 +#if CONFIG(IMAC_DIAGNOSTICS)
 +
 +void mainboard_log_pch_visibility(const char *phase);
++void imac_log_usb_wake(const char *phase);
 +void mainboard_log_s3_state(const char *phase);
 +void mainboard_s3_canary_verify(bool s3resume);
 +
 +#else /* compiled to nothing in production builds */
 +
 +static inline void mainboard_log_pch_visibility(const char *phase) { (void)phase; }
++static inline void imac_log_usb_wake(const char *phase) { (void)phase; }
 +static inline void mainboard_log_s3_state(const char *phase) { (void)phase; }
 +static inline void mainboard_s3_canary_verify(bool s3resume) { (void)s3resume; }
 +
@@ -3260,7 +3408,7 @@ index fa166a42443..24e9555eae2 100644
  
  void southbridge_smi_monitor(void)
 diff --git a/src/southbridge/intel/common/smihandler.c b/src/southbridge/intel/common/smihandler.c
-index a0bfc3567a5..7bfb867725c 100644
+index a0bfc3567a5..dc830e25f13 100644
 --- a/src/southbridge/intel/common/smihandler.c
 +++ b/src/southbridge/intel/common/smihandler.c
 @@ -110,6 +110,64 @@ static int power_on_after_fail(void)
@@ -3332,27 +3480,29 @@ index a0bfc3567a5..7bfb867725c 100644
  	 * event again. We need to set BIT13 (SLP_EN) though to make the
  	 * sleep happen.
  	 */
-+	if (CONFIG(BOARD_APPLE_IMAC12_2) && slp_typ == ACPI_S3)
++	if (CONFIG(IMAC_DIAGNOSTICS) && slp_typ == ACPI_S3)
 +		imac_s3_entry_probe(0);
 +
  	write_pmbase32(PM1_CNT, reg32 | SLP_EN);
  
-+	if (CONFIG(BOARD_APPLE_IMAC12_2) && slp_typ == ACPI_S3)
++	if (CONFIG(IMAC_DIAGNOSTICS) && slp_typ == ACPI_S3)
 +		imac_s3_entry_probe(1);
 +
  	/* Make sure to stop executing code here for S3/S4/S5 */
  	if (slp_typ >= ACPI_S3)
  		halt();
-@@ -293,6 +357,8 @@ static void southbridge_smi_apmc(void)
+@@ -293,6 +357,10 @@ static void southbridge_smi_apmc(void)
  	u8 reg8;
  
  	reg8 = apm_get_apmc();
-+	outb(0x6e, 0x70);
-+	outb(reg8, 0x71);
++	if (CONFIG(IMAC_DIAGNOSTICS)) {
++		outb(0x6e, 0x70);
++		outb(reg8, 0x71);
++	}
  	switch (reg8) {
  	case APM_CNT_ACPI_DISABLE:
  		write_pmbase32(PM1_CNT, read_pmbase32(PM1_CNT) & ~SCI_EN);
-@@ -478,6 +544,24 @@ void southbridge_smi_handler(void)
+@@ -478,6 +546,24 @@ void southbridge_smi_handler(void)
  	 */
  	smi_sts = reset_smi_status();
  

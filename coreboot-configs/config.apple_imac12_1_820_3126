@@ -1,4 +1,4 @@
-# This image was built using coreboot 26.09-15-g7e9d5f0421b5
+# This image was built using coreboot 26.09-18-gb463760c85ae-dirty
 CONFIG_NO_STAGE_CACHE=y
 CONFIG_VENDOR_APPLE=y
 CONFIG_CBFS_SIZE=0x200000

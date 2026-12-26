@@ -1,6 +1,6 @@
 # coreboot and payload source patches
 
-Two patches are needed to describe the released coreboot images at source level:
+Two patches describe the released coreboot images at source level:
 
 - `coreboot-patches/imac12x-coreboot-26.09-port.patch` — the iMac12,x coreboot
   mainboard port against upstream coreboot `26.09`
@@ -10,36 +10,109 @@ Two patches are needed to describe the released coreboot images at source level:
 
 The coreboot patch head is:
 
-`adc6248b694e29e9d182704a9a51e598214d92c3` (`sb/intel/bd82x6x: remove redundant PM_SREF_CONFIG write in sleep SMI`)
+`2f20d8b26f33a33454402075ac6b15763df4e39d` (`Documentation/apple: record the empty-slot test on the 820-2828`)
 
-It includes the mainboard port, USB EHCI-debug infrastructure used during
-development, optional diagnostic instrumentation, S3 resume hardening,
-DRAM-reset-gate handling, GPU strap probing/healing, PEG link programming,
-Thunderbolt/Light Ridge power handling, RTC-well CMOS scrubbing, board-variant
-audio selection, and the production turbo policy.
+The last two commits in the patch are documentation-only. The effective
+firmware-code head is:
+
+`e299db1624026e28c382886b5b4b1f5205a1ad19` (`mb/apple/imac12_2: remember whether an MXM card is fitted`)
+
+The patch includes the mainboard port, USB EHCI-debug infrastructure used
+during development, optional diagnostic instrumentation, S3 resume hardening,
+DRAM-reset-gate handling, GPU strap probing/healing and MXM-card-presence
+retry logic, PEG link programming, Thunderbolt/Light Ridge power handling,
+RTC-well CMOS scrubbing, board-variant audio selection, and the production
+turbo policy.
+
+The patch is curated for publication: local agent/workspace notes, saved config
+snapshots, and unrelated GRUB2/U-Boot payload experiments are omitted. The two
+release-relevant embedded configurations are supplied separately under
+`coreboot-configs/` as described below.
+
+## What changed in the 2026-12-26 coreboot update
+
+Post-release testing on the real 820-3126 exposed one S3 hang. Comparison
+with the earlier December build found two resume-path defects, neither proven
+to be the sole cause of that hang but both real:
+
+- a fitted GPU that did not answer during resume could be treated as an empty
+  slot, causing the needed platform reset to be skipped
+- an old diagnostic hook could overwrite the OS wake vector with `cli; jmp $`
+  or stall resume for tens of seconds when certain CMOS markers were present
+
+The update removes the wake-vector/stall hook from the production path, treats
+a known fitted but non-answering GPU as needing recovery, and remembers in
+CMOS whether an MXM card has been seen. A known-empty slot now avoids needless
+S3 recovery resets; a known-fitted card still receives the bounded retry
+sequence. The rules and test results are documented in the patch at
+`Documentation/mainboard/apple/imac12_1-820-3126-s3.md`.
 
 ## Exact binary/source provenance
 
-The released binaries were validated before the final `adc6248b694` cleanup
-commit:
+Both shipped images embed:
 
-- the 820-3126 image embeds `26.09-15-g7e9d5f0421b5`
-- the 820-2828 image embeds `26.09-14-g4c482a34881e-dirty`; that build's tree
-  content was later committed as `7e9d5f0421b`
+`26.09-18-gb463760c85ae-dirty`
 
-`adc6248b694` removes a PM_SREF_CONFIG write that was measured on both Sandy
-and Ivy to duplicate the register's power-on value exactly. It is therefore a
-behavior-neutral source cleanup, but the exact validated binaries still contain
-the redundant write. Do not mistake this one-commit delta for a validation
-contradiction.
+That version string needs explanation. The builds were made while the
+card-marker change was still uncommitted on top of `b463760c85ae`, so the
+embedded Git describe string does not name `e299db16240`. The resulting
+firmware code is equivalent to committed `e299db16240`; the later commits
+`767a9b5c090` and `2f20d8b26f3` only update documentation.
+
+The shipped full-chip images are deterministic release compositions, not raw
+live-chip backups:
+
+- bytes through the end of `RW_MRC_CACHE` (`0x60ffff`) come from the prior
+  clean static board-specific release images, preserving the intended
+  descriptor/ME/low-padding/MRC-cache layout rather than copying runtime state
+  from a live machine
+- bytes from `0x610000` onward — the FMAP block and `COREBOOT` CBFS area —
+  come from the 2026-12-26 local coreboot builds
+
+### 820-2828
+
+Released image:
+
+`coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin`
+
+SHA-256:
+
+`d0077f484711193015e7c0d1598d2a808e9416fece6de7beeb090ecea1818a51`
+
+Its COREBOOT content is byte-identical to the externally flashed validation
+image `2828-flash.bin` (SHA-256
+`9d5dd0416ee6ae3c93c90953f88497c613d08252cba7bcebda5b8c039aa22478`).
+That cardless Ivy i5-3450 bench validation reached DietPi in 56 and 57 seconds
+on two power-ons and passed 4/4 Linux S3 cycles with no extra GPU reset. The
+release-composed full-chip bytes were not separately power-tested.
+
+### 820-3126
+
+Released image:
+
+`coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin`
+
+SHA-256:
+
+`3d31255f3feba18bdf5936de1b4d916b0d01851b4160ecfebb4740c49b2aeba7`
+
+This is the diagnostics-off build. The corresponding diagnostics-on validation
+image `3126-flash2.bin` (SHA-256
+`3f69cfbf9826415adfd988984c74dc23a1730cfb9dd679fc476d985643a25fda`)
+was internally flashed and verified on the real 820-3126. In the final
+card-marker build it passed 6/6 Linux S3 cycles and 6/6 macOS unattended wake
+tests; the preceding resume-fix build passed 12/12 Linux S3 cycles and 40/40
+macOS RTC wakes. The shipped diagnostics-off build uses the same functional
+source and differs in configuration by compiling out `CONFIG_IMAC_DIAGNOSTICS`,
+but its exact full-chip bytes have not yet been flashed.
 
 The supplied config files are the exact embedded configurations extracted from
-the two release images:
+the two released images:
 
 - `coreboot-configs/config.apple_imac12_2_820_2828`
 - `coreboot-configs/config.apple_imac12_1_820_3126`
 
-They have USB debug disabled and `CONFIG_IMAC_DIAGNOSTICS` off. Both use the
+Both have USB debug disabled and `CONFIG_IMAC_DIAGNOSTICS` off. Both use the
 `imac12-generic` UEFIPayload branch name and pin `CONFIG_PAYLOAD_FILE` to the
 historical objdir path used to prevent accidental reuse of a stale payload.
 That path is part of the preserved build provenance, not a recommendation for
@@ -47,12 +120,13 @@ a new directory layout.
 
 ## Payload patch
 
-The released images use the `imac12-generic` UEFIPayload build. The important
-production change is a USB-settle loop: chained-hub USB enumeration often
-finishes after EDK2's first `ConnectAll`, so a single-pass boot-option refresh
-can build no USB boot option and make a good firmware image appear not to boot.
-The payload waits until the USB handle count is quiet for two consecutive
-400 ms polls, capped at about four seconds, before refreshing boot options.
+The released images continue to use the `imac12-generic` UEFIPayload build.
+The important production change is a USB-settle loop: chained-hub USB
+enumeration often finishes after EDK2's first `ConnectAll`, so a single-pass
+boot-option refresh can build no USB boot option and make a good firmware
+image appear not to boot. The payload waits until the USB handle count is
+quiet for two consecutive 400 ms polls, capped at about four seconds, before
+refreshing boot options.
 
 The final payload contains no MXM-card-specific embedded content. Its archived
 reference build in the project was:
@@ -64,9 +138,6 @@ The payload patch base and result are:
 
 - base: `1d840d4e6ed0e9a13fee47936c330f4f0cbf6510`
 - project branch head: `eeaa74c8ae6535502efae9f99d5d2af3efe96cf6`
-
-Both patches were dry-run tested against their stated bases during release
-preparation.
 
 ## Rebuild outline
 
@@ -106,8 +177,9 @@ reproduction can depend on toolchain and EDK2 submodule state; compare the
 payload and final CBFS contents rather than assuming success from a completed
 build alone.
 
-To make a flashable rebuilt image, splice the new top-2-MiB coreboot portion
-under the lower 6 MiB from the matching released `.fullchip.bin` image. Never
+To make a flashable rebuilt image, splice the new bytes from `0x610000`
+onward — the FMAP block and top-2-MiB coreboot area — under the lower bytes
+through `0x60ffff` from the matching released `.fullchip.bin` image. Never
 flash a bare `build/coreboot.rom` as a complete chip.
 
 ## Production policy notes
@@ -115,12 +187,13 @@ flash a bare `build/coreboot.rom` as a complete chip.
 - The release images intentionally use board-appropriate Intel ME 7.0.1193.0
   regions. The cleaned ME 8.1 experiment was root-caused as the coreboot macOS
   S3 regression and must not be transplanted into these images.
-- Firmware does not write turbo-ratio MSRs. The final production policy keeps
+- Firmware does not write turbo-ratio MSRs. The production policy keeps
   factory-fused ratios; raised maxbins-style experiments belong outside the
   firmware, if at all.
 - `CONFIG_IMAC_DIAGNOSTICS` gates the former CMOS breadcrumbs, S3 register
   dumps, DRAM canary, GPU probe, scan-bus telemetry, and SMI recording. It is
-  off in production. The functional hardware workarounds remain unconditional.
+  off in both shipped images. The functional hardware workarounds remain
+  unconditional.
 - Windows on coreboot has not been tested on either board; careful reports are
   welcome.
 - If macOS is the desired operating system, OpenCore must be part of the boot
