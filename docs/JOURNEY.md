@@ -328,16 +328,21 @@ whether an MXM card was known to be fitted. The firmware now remembers that in
 CMOS: a known-empty slot avoids needless recovery resets, while a known-fitted
 card that does not answer still receives the bounded retry sequence. On the
 820-3126, the diagnostics-on validation build passed repeated Linux S3 cycles
-and macOS unattended wake tests. On the cardless 820-2828 bench, the
-diagnostics-off build reached Linux quickly on repeated power-ons and resumed
-without the extra GPU reset or USB root-hub power loss.
+and macOS unattended wake tests. A full-chip image carrying that same
+validation coreboot region was later written as a complete 8 MiB chip image,
+verified, read back in full, cold-booted after AC removal, and passed another
+six Linux S3 cycles. On the cardless 820-2828 bench, the diagnostics-off
+build was externally full-chip flashed, reached Linux quickly on repeated
+power-ons, and resumed without the extra GPU reset or USB root-hub power
+loss.
 
 The updated release ships the same functional source with diagnostics compiled
-out on both boards. The 820-2828 COREBOOT content was directly flash-validated;
-the exact diagnostics-off 820-3126 full-chip bytes are still awaiting their own
-flash validation, even though their diagnostics-on validation twin passed. That
-distinction is deliberate: the project has already been burned by assuming that
-“almost the same firmware” is the same firmware.
+out on both boards. On 820-2828 that stripped configuration is the one that
+received full-chip bench validation. On 820-3126 the whole-chip write test was
+performed with the instrumented validation build, so the remaining gap is a
+confirmation flash of the stripped production configuration, not the absence
+of full-chip testing. That distinction is deliberate: the project has already
+been burned by assuming that “almost the same firmware” is the same firmware.
 
 One adjacent investigation also turned out not to be firmware. Slow or dead
 macOS mouse/keyboard input after wake was traced to kext authentication waiting
@@ -353,10 +358,11 @@ coreboot is the cleaner engineering artifact. It has source, repeatable build
 inputs, board-specific recovery logic, and production-configuration images for
 both boards. The current release disables USB debug and the former diagnostic
 instrumentation, uses healthy ME7 regions, keeps factory CPU turbo state, and
-retains the functional hardware workarounds. Its validation status remains
-exact-image specific, especially on 820-3126 where the diagnostics-off bytes
-still need their own flash test. coreboot is the path to choose when
-maintainability, transparency, or macOS-on-coreboot experimentation matters.
+retains the functional hardware workarounds. Both board lines now have
+full-chip validation evidence; the remaining 820-3126 caveat is only that the
+stripped production configuration still deserves its own confirmation flash.
+coreboot is the path to choose when maintainability, transparency, or
+macOS-on-coreboot experimentation matters.
 
 The patched Apple EFI images are remarkable in a different way. They preserve
 much more of the machine's original firmware behavior while adding Ivy memory

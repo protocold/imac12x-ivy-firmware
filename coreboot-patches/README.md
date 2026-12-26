@@ -82,9 +82,12 @@ SHA-256:
 Its COREBOOT content is byte-identical to the externally flashed validation
 image `2828-flash.bin` (SHA-256
 `9d5dd0416ee6ae3c93c90953f88497c613d08252cba7bcebda5b8c039aa22478`).
-That cardless Ivy i5-3450 bench validation reached DietPi in 56 and 57 seconds
-on two power-ons and passed 4/4 Linux S3 cycles with no extra GPU reset. The
-release-composed full-chip bytes were not separately power-tested.
+That validation image was a complete full-chip bench image assembled from the
+bench machine's live low regions plus the new diagnostics-off coreboot build.
+It was externally flashed, verified, reached DietPi in 56 and 57 seconds on
+two power-ons, and passed 4/4 Linux S3 cycles with no extra GPU reset. The
+public artifact substitutes the prior clean static low regions instead of
+copying that bench machine's post-boot runtime state.
 
 ### 820-3126
 
@@ -102,9 +105,18 @@ image `3126-flash2.bin` (SHA-256
 was internally flashed and verified on the real 820-3126. In the final
 card-marker build it passed 6/6 Linux S3 cycles and 6/6 macOS unattended wake
 tests; the preceding resume-fix build passed 12/12 Linux S3 cycles and 40/40
-macOS RTC wakes. The shipped diagnostics-off build uses the same functional
-source and differs in configuration by compiling out `CONFIG_IMAC_DIAGNOSTICS`,
-but its exact full-chip bytes have not yet been flashed.
+macOS RTC wakes.
+
+A full-chip image carrying that same validation coreboot region,
+`820-3126-healfix-20261226_fullchip.bin` (SHA-256
+`00241cd9b64f7285bb537830ceb5a03484c8e7c3b2f031b13eef05ae381c9b4c`), was then
+written as a complete 8 MiB chip image from Linux, verified, and separately
+read back with every region matching, ME included. After AC removal it
+cold-booted to Linux with ME 7.0.1193.0 Normal/No Error and passed another
+6/6 Linux S3 cycles. macOS sleep was not rerun after that whole-chip write.
+The shipped diagnostics-off build uses the same functional source and differs
+in configuration by compiling out `CONFIG_IMAC_DIAGNOSTICS`; a confirmation
+flash of that stripped production configuration is still pending.
 
 The supplied config files are the exact embedded configurations extracted from
 the two released images:

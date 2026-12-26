@@ -6,7 +6,7 @@
       "kind": "coreboot",
       "board": "820-2828",
       "variant": "coreboot-resumefix-me7",
-      "validation": "Coreboot content validated on bench 820-2828 with Ivy i5-3450 in a cardless configuration: externally flashed and verified as the live test image, two power-ons reached DietPi in 56 and 57 seconds, and 4/4 Linux S3 cycles resumed with no extra GPU reset or USB root-hub power loss. The shipped full-chip image uses the same validated COREBOOT region with the prior clean static platform/MRC regions; the exact shipped full-chip bytes were not separately power-tested. Windows untested; macOS not validated on this image.",
+      "validation": "Diagnostics-off coreboot payload validated on bench 820-2828 with Ivy i5-3450 in a cardless configuration: externally full-chip flashed and verified, two power-ons reached DietPi in 56 and 57 seconds, and 4/4 Linux S3 cycles resumed with no extra GPU reset or USB root-hub power loss. The shipped full-chip image uses the same validated COREBOOT region with prior clean static platform/MRC regions rather than copying post-boot runtime state. Windows untested; macOS not validated on this image.",
       "file": "firmware/coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin",
       "sha256": "d0077f484711193015e7c0d1598d2a808e9416fece6de7beeb090ecea1818a51",
       "flashable_as_is": true,
@@ -22,7 +22,7 @@
       "kind": "coreboot",
       "board": "820-3126",
       "variant": "coreboot-resumefix-me7",
-      "validation": "The matching diagnostics-on validation twin was validated on real 820-3126 with installed Sandy i7-2600S and AMD Venus XTX: internally flashed and verified, with 6/6 Linux S3 cycles and 6/6 macOS unattended wake tests passed in the final card-marker build. The preceding resume-fix build passed 12/12 Linux S3 cycles and 40/40 macOS RTC wakes. This shipped image compiles the same functional source with diagnostics off, but these exact diagnostics-off full-chip bytes have not yet been flashed. No Ivy CPU test on this board is recorded. Windows untested.",
+      "validation": "The diagnostics-on validation build was validated on real 820-3126 with installed Sandy i7-2600S and AMD Venus XTX: 6/6 Linux S3 cycles and 6/6 macOS unattended wake tests passed in the final card-marker build, while the preceding resume-fix build passed 12/12 Linux S3 cycles and 40/40 macOS RTC wakes. A full-chip image carrying the same validation coreboot region was then written as a complete 8 MiB chip image, verified, read back in full, cold-booted after AC removal, and passed another 6/6 Linux S3 cycles; macOS sleep was not rerun after the whole-chip write. This shipped image compiles the same functional source with diagnostics off; a confirmation flash of the stripped configuration is still pending. No Ivy CPU test on this board is recorded. Windows untested.",
       "file": "firmware/coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin",
       "sha256": "3d31255f3feba18bdf5936de1b4d916b0d01851b4160ecfebb4740c49b2aeba7",
       "flashable_as_is": true,
@@ -32,7 +32,8 @@
       "payload": "imac12-generic UEFIPayload with USB-settle fix; no card-specific content",
       "payload_fd_sha256": "18f62b4f2cff4c6656df7820a8530698579e2d257bee3c885b69bb8175639eb9",
       "release_composition": "Prior clean static 820-3126 bytes through the end of RW_MRC_CACHE (0x60ffff), with bytes from 0x610000 onward (FMAP plus COREBOOT) taken from the 2026-12-26 diagnostics-off build.",
-      "hardware_validation_image_sha256": "3f69cfbf9826415adfd988984c74dc23a1730cfb9dd679fc476d985643a25fda"
+      "hardware_validation_image_sha256": "3f69cfbf9826415adfd988984c74dc23a1730cfb9dd679fc476d985643a25fda",
+      "fullchip_validation_image_sha256": "00241cd9b64f7285bb537830ceb5a03484c8e7c3b2f031b13eef05ae381c9b4c"
     },
     {
       "kind": "apple",
