@@ -49,8 +49,8 @@ Recommended starting points:
 - **820-3126:** use the 820-3126 coreboot resume-fix ME7 full-chip image. The
   instrumented validation build was written to the real machine as a complete
   8 MiB chip image, verified, read back, cold-booted after AC removal, and
-  passed 6/6 Linux S3 cycles. The same validation build had also passed 6/6
-  macOS unattended wake tests. The shipped image is the production
+  passed 6/6 Linux S3 cycles. The same validation coreboot region had also
+  passed 6/6 macOS unattended wake tests. The shipped image is the production
   diagnostics-off counterpart of that validated line; a confirmation flash of
   the stripped configuration is still pending. No Ivy CPU has been physically
   tested in that machine, but Ivy is expected to work because the 820-3126
@@ -88,7 +88,7 @@ You can also send support directly to my PayPal email:
 | Image | Board | Lineage | Intended use / status |
 |---|---|---|---|
 | [`coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin`](firmware/coreboot-imac12_2-820-2828-resumefix-me7-2026-12-26.fullchip.bin) | 820-2828 | coreboot 26.09 production port | **Resume-fix ME7 image, diagnostics off.** The diagnostics-off firmware payload was externally full-chip flash-validated on the Ivy i5-3450 bench board, cardless/Linux-focused: two cold boots to DietPi in 56/57 seconds and 4/4 Linux S3 resumes with no extra GPU reset. Windows untested; macOS not validated on this image. |
-| [`coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin`](firmware/coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin) | 820-3126 | coreboot 26.09 production port | **Resume-fix ME7 image, diagnostics off.** The instrumented validation build was whole-chip written, verified, read back, AC-cold-booted, and passed 6/6 Linux S3 cycles on the real 820-3126 with its installed Sandy i7-2600S; the same validation build had already passed 6/6 macOS unattended wake tests. The stripped production configuration still awaits a confirmation flash. No Ivy CPU test on this board, though Ivy is expected but unproven because the two boards share the same coreboot codebase and native memory-init path. Windows untested. |
+| [`coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin`](firmware/coreboot-imac12_1-820-3126-resumefix-me7-2026-12-26.fullchip.bin) | 820-3126 | coreboot 26.09 production port | **Resume-fix ME7 image, diagnostics off.** The instrumented validation build was whole-chip written, verified, read back, AC-cold-booted, and passed 6/6 Linux S3 cycles on the real 820-3126 with its installed Sandy i7-2600S; the same validation coreboot region had already passed 6/6 macOS unattended wake tests. The stripped production configuration still awaits a confirmation flash. No Ivy CPU test on this board, though Ivy is expected but unproven because the two boards share the same coreboot codebase and native memory-init path. Windows untested. |
 | [`apple-efi-imac12_2-r27-asus4102-nvidia-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r27-asus4102-nvidia-goponly.sanitized.bin) | 820-2828 | Apple EFI + ASUS 4102 MRC | **NVIDIA / no-wake-reset variant.** Intended for NVIDIA MXM cards or other GPUs that survive stock sleep/wake. Requires personalization. |
 | [`apple-efi-imac12_2-r28-asus4102-amd-gcn-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r28-asus4102-amd-gcn-goponly.sanitized.bin) | 820-2828 | Apple EFI + ASUS 4102 MRC | **AMD-GCN / wake-reset variant.** Intended for AMD GCN1-3 MXM cards that need the once-per-wake platform reset and Thunderbolt-rail handling. Requires personalization. |
 | [`apple-efi-imac12_2-r29a-apple2012-amd-gcn-goponly.sanitized.bin`](firmware/apple-efi-imac12_2-r29a-apple2012-amd-gcn-goponly.sanitized.bin) | 820-2828 | Apple EFI + Apple 2012 MemoryInit | **AMD-GCN / wake-reset variant.** Apple 2012 memory init on the r28-style wake-reset/Thunderbolt-rail base. Requires personalization. |
