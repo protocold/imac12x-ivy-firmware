@@ -1,17 +1,39 @@
-# iMac12,x Ivy Bridge firmware
+# iMac12,x firmware: Ivy Bridge and AMD-GCN sleep work
 
-Experimental firmware for running Ivy Bridge CPUs on selected 2011 iMac logic
-boards, developed through two independent lineages:
+Experimental firmware for selected 2011 iMac logic boards, developed through
+two independent lineages:
 
 - a native **coreboot** port for Apple boards **820-2828** (27-inch iMac12,2)
   and **820-3126** (21.5-inch iMac12,1)
 - patched **Apple EFI** images for **820-2828**, using either an ASUS-derived
   Ivy memory-reference-code module or Apple's own 2012 iMac memory-init module
 
+The project began as Ivy Bridge CPU enablement, but that is not its only use.
+The AMD-GCN sleep/wake work is independently useful on machines still running
+their original Sandy Bridge CPUs.
+
 This release is the result of many sleepless nights and more than 500 flashes
 across the two firmware lineages — no kidding. It is bench-proven research
 firmware, not an Apple, Intel, ASUS, or coreboot product. External
 SPI-programmer recovery is mandatory.
+
+## Not just for Ivy upgrades
+
+If you are keeping the original Sandy Bridge CPU but have installed an AMD
+GCN1-3 MXM card, the wake-reset work here is still relevant to you. You do not
+need to care about the Ivy memory-init problem to benefit from the sleep fix.
+
+For Apple EFI on 820-2828, **`r29A` is the conservative Sandy + AMD-GCN
+starting point**: on Sandy it keeps Apple's original 2011 memory-init path,
+while retaining the r28-line AMD wake-reset and Thunderbolt-rail handling.
+`r28` is the corresponding ASUS-MRC variant. For coreboot, Sandy is also part
+of the validation story rather than a legacy afterthought — the real 820-3126
+validation machine runs its installed Sandy i7-2600S, and the same card-aware
+GPU recovery work applies regardless of whether the goal is Sandy sleep or an
+Ivy upgrade.
+
+In short: Ivy enablement is one major part of this release, not the only
+reason to use it.
 
 ## TL;DR
 
